@@ -390,6 +390,10 @@ class Cluster:
     skip: str | None = None
     decision: str = ""
     flags: dict[str, str] = field(default_factory=dict)
+    # Set only when the lead-entity pass unioned several greedy clusters:
+    # the item lists of the parts, and a one-line why for poster.log.
+    parts: list[list[Item]] = field(default_factory=list)
+    merge_why: str = ""
 
     @property
     def first_published(self) -> datetime:
@@ -796,81 +800,147 @@ def cluster_items(items: list[Item], sim: Similarity, cfg: dict) -> list[Cluster
             clusters.append(Cluster(items=[it]))
     for n, cl in enumerate(clusters):
         cl.cid = f"c{n:03d}"
-    return merge_lead_noun_clusters(clusters, window)
+    if clu_enabled(cfg):
+        return merge_lead_noun_clusters(clusters, window, sim)
+    return clusters
+
+
+def clu_enabled(cfg: dict) -> bool:
+    return bool(cfg.get("lead_merge", True))
+
+
+# Lead-entity merge ------------------------------------------------------
+#
+# Pairwise similarity can split one story when some outlets describe a
+# capability ("calls and texts") and others the competitor ("Gemini"). This
+# pass re-joins greedy clusters, but only on strong evidence. It is
+# deliberately conservative: a wrong merge turns unrelated stories into a
+# BIG post, which is worse than a split story that misses the floor.
+
+# A lead must be a specific app/product. Companies, product lines, OS skins,
+# regulators and umbrella terms are never leads (Samsung, Apple, Google,
+# Android Auto, Galaxy*, Pixel*, One UI, ...).
+LEAD_PRODUCT_LINE_RE = re.compile(
+    r"^(galaxy|pixel|android|wear os|one ui|coloros|hyperos|oxygenos|magic os|chromeos|chromebook|googlebook|"
+    r"gemini|feature drop|material|security|eu$|dma$|doj$|antitrust$|fcc$)"
+)
+# Filler words that never identify a story, even though they are not in
+# GENERIC_STEMS. "android" and "gemini" are deliberately NOT excluded from
+# key nouns: "ChatGPT for Android" and "ChatGPT vs Gemini" share exactly those.
+_NOUN_FILLER = (
+    "work", "works", "working", "used", "using", "this", "that", "with", "from", "have", "make", "makes",
+    "more", "most", "into", "your", "yours", "will", "just", "than", "then", "they", "them", "what",
+    "about", "after", "before", "could", "would", "should", "still", "every", "other", "another",
+    "report", "reports", "reportedly", "says", "said", "get", "gets", "adds", "added", "bring", "brings",
+    "support", "supports", "app", "apps", "update", "updates", "feature", "features", "user", "users",
+    "phone", "phones", "device", "devices", "mobile", "version", "release", "released", "news",
+    "price", "prices", "deal", "deals", "black", "friday", "best", "better", "good", "great",
+)
+NOUN_STOP = (GENERIC_STEMS - {stem("android"), stem("gemini")}) | frozenset(stem(w) for w in _NOUN_FILLER)
+MERGE_BLOCK_FLAGS = frozenset({"deal", "opinion", "listicle", "sponsored", "howto", "roundup"})
+MIN_SHARED_NOUNS = 2
+MIN_NOUN_LEN = 4
+
+
+def lead_allowed(ent: str) -> bool:
+    return bool(ent) and ent not in COMPANY_ENTITIES and not LEAD_PRODUCT_LINE_RE.match(ent)
 
 
 def title_lead_entity(title: str) -> str | None:
-    """First distinctive named entity in the headline.
+    """The headline's specific lead product/app, or None.
 
-    Company names are skipped when a product or app also appears, so
-    "OnePlus Wants to Swap Out Google's Phone ... ColorOS 17" leads with
-    ColorOS, not OnePlus.
+    The lead is the first named non-company entity. If that entity is a
+    product line / OS skin / umbrella term (Android Auto, One UI, Galaxy AI,
+    Gemini, ...), there is no lead and the headline never takes part in the
+    merge: a title that starts with a product line is too generic to anchor on.
     """
     text = html.unescape(title or "").replace("\u2019", "'").replace("\u2018", "'")
-    first_company = None
     for m in NAMED_RE.finditer(text):
         ent = norm_entity(m.group(1))
         if ent in COMPANY_ENTITIES:
-            if first_company is None:
-                first_company = ent
             continue
-        return ent
-    if first_company:
-        return first_company
-    strong = strong_entities(text)
-    return next(iter(sorted(strong))) if strong else None
+        return ent if lead_allowed(ent) else None
+    return None
+
+
+def _lead_forms(lead: str) -> set[str]:
+    compact = re.sub(r"[^a-z0-9]", "", lead.lower())
+    forms = {lead, compact, stem(compact)}
+    for tok in re.findall(r"[a-z0-9]+", lead.lower()):
+        forms.add(tok)
+        forms.add(stem(tok))
+    return forms
 
 
 def item_key_nouns(item: Item, lead: str | None) -> set[str]:
-    """Distinctive nouns for a headline, used to merge split clusters.
+    """Stemmed nouns that can identify a story, for the merge pass.
 
-    rare_stems already drops generic Android-news and product-line words
-    (including "gemini" as a product line). Named non-company entities
-    other than the lead are added back so "ChatGPT ... Gemini's job" and
-    "ChatGPT ... make Gemini ... redundant" still share a noun.
+    Never counts the lead or its compacted/stemmed form, filler and generic
+    Android-news words, versions/numbers, or anything shorter than
+    MIN_NOUN_LEN characters.
     """
-    nouns = set(rare_stems(item.title))
-    for e in item.weak | item.strong:
-        if e in COMPANY_ENTITIES or (lead and e == lead):
+    forms = _lead_forms(lead) if lead else set()
+    out = set()
+    for tok in item.toks:
+        if tok in NOUN_STOP or tok in forms or len(tok) < MIN_NOUN_LEN:
             continue
-        nouns.add(e)
-        if " " not in e:
-            nouns.add(stem(e))
-    if lead:
-        nouns.discard(lead)
-        nouns.discard(stem(lead))
-        for part in lead.split():
-            nouns.discard(part)
-            nouns.discard(stem(part))
-        # "coloros17" is the lead "coloros" plus a version, not a second noun.
-        nouns = {n for n in nouns if not (n.startswith(lead) or lead.startswith(n))}
-    return {n for n in nouns if n and not VERSION_RE.match(n) and not n.isdigit()}
+        if any(ch.isdigit() for ch in tok) or VERSION_RE.match(tok):
+            continue
+        if lead and (tok.startswith(re.sub(r"[^a-z0-9]", "", lead)) and len(tok) <= len(lead) + 3):
+            continue
+        out.add(tok)
+    return out
 
 
-def merge_lead_noun_clusters(clusters: list[Cluster], window: timedelta) -> list[Cluster]:
-    """Union clusters that share a lead entity and at least one key noun.
+def _model_codes(item: Item) -> set[str]:
+    """Model/version identities (galaxyzfold8, s25, pixel10, coloros17)."""
+    return {e for e in item.strong if any(ch.isdigit() for ch in e)}
 
-    Pairwise similarity can split one story when some outlets describe a
-    capability (calls and texts) and others describe the competitor
-    (Gemini). Outlet count must be taken across the merged story before
-    scoring.
+
+def _median_blocked(items: list[Item]) -> bool:
+    """True when the cluster's median framing is deal/opinion/listicle/etc.
+
+    Mirrors score_cluster: sort by how many blocking flags each item has and
+    take the median (lower median on ties).
+    """
+    def n_block(i: Item) -> int:
+        return sum(1 for k in i.flags if k in MERGE_BLOCK_FLAGS)
+    ordered = sorted(items, key=n_block, reverse=True)
+    return n_block(ordered[(len(ordered) - 1) // 2]) > 0
+
+
+def _pair_merge_why(a: Item, b: Item, window: timedelta, sim: Any) -> str | None:
+    if not a.published or not b.published or abs(a.published - b.published) > window:
+        return None
+    la, lb = title_lead_entity(a.title), title_lead_entity(b.title)
+    if not la or la != lb:
+        return None
+    shared = item_key_nouns(a, la) & item_key_nouns(b, lb)
+    if len(shared) < MIN_SHARED_NOUNS:
+        return None
+    ma, mb = _model_codes(a), _model_codes(b)
+    if ma and mb and not (ma & mb):
+        return None  # different model numbers (Fold 6 vs Fold 8)
+    if sim is not None:
+        _, why = sim.score(a, b)
+        if "guard(" in why:
+            return None  # same-product, different-story guard
+    return f"lead={la}; shared={','.join(sorted(shared))}"
+
+
+def merge_lead_noun_clusters(clusters: list[Cluster], window: timedelta, sim: Any = None) -> list[Cluster]:
+    """Union greedy clusters that are the same story by lead + key nouns.
+
+    A pair of headlines (one per cluster) must share a specific lead
+    product/app and 2+ key nouns of 4+ characters, sit inside the clustering
+    window, not span different model numbers, and respect the same-product
+    guard. Neither cluster may have a deal/opinion/listicle/... median
+    framing. Merged clusters keep `parts` so score_cluster can refuse BIG on
+    merge-derived outlets alone.
     """
     if len(clusters) < 2:
         return clusters
-
-    leads: list[set[str]] = []
-    nouns: list[set[str]] = []
-    for cl in clusters:
-        cl_leads: set[str] = set()
-        cl_nouns: set[str] = set()
-        for it in cl.items:
-            lead = title_lead_entity(it.title)
-            if lead:
-                cl_leads.add(lead)
-            cl_nouns |= item_key_nouns(it, lead)
-        leads.append(cl_leads)
-        nouns.append(cl_nouns)
-
+    blocked = [_median_blocked(cl.items) for cl in clusters]
     parent = list(range(len(clusters)))
 
     def find(i: int) -> int:
@@ -879,38 +949,46 @@ def merge_lead_noun_clusters(clusters: list[Cluster], window: timedelta) -> list
             i = parent[i]
         return i
 
-    def same_window(a: Cluster, b: Cluster) -> bool:
-        for ia in a.items:
-            if not ia.published:
-                continue
-            for ib in b.items:
-                if ib.published and abs(ia.published - ib.published) <= window:
-                    return True
-        return False
-
+    whys: dict[int, list[str]] = {}
     for i in range(len(clusters)):
-        if not leads[i] or not nouns[i]:
+        if blocked[i]:
             continue
         for j in range(i + 1, len(clusters)):
-            if not (leads[i] & leads[j] and nouns[i] & nouns[j]):
+            if blocked[j]:
                 continue
-            if not same_window(clusters[i], clusters[j]):
+            why = None
+            for ia in clusters[i].items:
+                for ib in clusters[j].items:
+                    why = _pair_merge_why(ia, ib, window, sim)
+                    if why:
+                        break
+                if why:
+                    break
+            if not why:
                 continue
             a, b = find(i), find(j)
             if a != b:
                 parent[b] = a
+            whys.setdefault(find(i), []).append(why)
 
-    groups: dict[int, list[Cluster]] = {}
-    for i, cl in enumerate(clusters):
-        groups.setdefault(find(i), []).append(cl)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(clusters)):
+        groups.setdefault(find(i), []).append(i)
+    # whys were keyed by an intermediate root; gather per final root
+    final_whys: dict[int, list[str]] = {}
+    for root_key, ws in whys.items():
+        final_whys.setdefault(find(root_key), []).extend(ws)
     out: list[Cluster] = []
-    for members in groups.values():
-        if len(members) == 1:
-            out.append(members[0])
+    for root, idxs in groups.items():
+        if len(idxs) == 1:
+            out.append(clusters[idxs[0]])
             continue
-        items = [it for m in members for it in m.items]
+        items = [it for i in idxs for it in clusters[i].items]
         items.sort(key=lambda it: it.published or datetime.min.replace(tzinfo=timezone.utc))
-        out.append(Cluster(items=items))
+        cl = Cluster(items=items)
+        cl.parts = [list(clusters[i].items) for i in idxs]
+        cl.merge_why = f"merged {len(idxs)} clusters: " + " | ".join(dict.fromkeys(final_whys.get(root, [])))
+        out.append(cl)
     out.sort(key=lambda cl: cl.first_published)
     for n, cl in enumerate(out):
         cl.cid = f"c{n:03d}"
@@ -979,8 +1057,21 @@ def score_cluster(cl: Cluster, cfg: dict, now: datetime) -> None:
     cl.score = round(s, 2)
     cl.breakdown = parts
     cl.flags = flags
+    # A cluster built by the lead-entity merge cannot be BIG on merge-derived
+    # outlets alone: one of its parts must already have 2+ outlets, or reach
+    # the BIG score without the merge.
+    merge_ok = True
+    if cl.parts:
+        merge_ok = False
+        for part in cl.parts:
+            sub = Cluster(items=list(part))
+            score_cluster(sub, cfg, now)
+            if len(sub.outlets) >= 2 or sub.score >= float(sc["big_score"]):
+                merge_ok = True
+                break
     cl.big = (
-        len(outlets) + (1 if cl.official and sc.get("official_counts_as_outlet") else 0) >= int(sc["big_min_outlets"])
+        merge_ok
+        and len(outlets) + (1 if cl.official and sc.get("official_counts_as_outlet") else 0) >= int(sc["big_min_outlets"])
         and cl.score >= float(sc["big_score"])
         and not (rumor and not sc.get("rumor_can_be_big", False))
         and not any(k in flags for k in sc.get("never_big", []))
@@ -1506,6 +1597,8 @@ def describe(cl: Cluster) -> str:
     lines = [f"[{cl.cid}] score {cl.score:g}{' BIG' if cl.big else ''}  outlets={','.join(cl.outlets) or '-'}"
              f"{' +official' if cl.official else ''}  first={fmt(cl.first_published)}",
              f"    why: {'; '.join(cl.breakdown)}"]
+    if cl.merge_why:
+        lines.insert(2, f"    {cl.merge_why}")
     if cl.decision:
         lines.append(f"    -> {cl.decision}: {cl.post_title}")
         lines.append(f"       {cl.post_url}")

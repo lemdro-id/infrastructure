@@ -121,6 +121,10 @@ Live audit of the Google and Android Developers feeds, plus additions:
   - `tok_alone` (0.55)
   - `resid_min` (0.12), `guard_tok_max` (0.5)
   - `event_bonus`
+  - `lead_merge` (true): a second pass re-joins split clusters. Both headlines must lead with the same specific product or app, never a company or product line (Samsung, Apple, Google, Android Auto, Galaxy*, Pixel, One UI, Gemini, ...). They must also share 2+ key nouns of 4+ characters, not counting the lead, filler, versions or model numbers.
+    - Pairs never merge across different model numbers, when either cluster's median framing is deal, opinion or listicle, or when the same-product/different-story guard fires.
+    - A merged cluster is BIG only if one of its parts already had 2+ outlets or scored 6 or more on its own.
+    - Set `false` to turn the pass off.
 - Re-run `replay.py` after changes and read the cluster list in `replay.md`.
 - Add `synonyms` when outlets word the same topic differently.
 - Embedding comparison (bge-small, cosine 0.84) on 328 articles: 83 same-story pairs layered, 74 by embedding, 59 shared.
