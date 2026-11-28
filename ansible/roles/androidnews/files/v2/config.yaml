@@ -30,6 +30,7 @@ clustering:
   link_window_hours: 36        # layer 1 (shared official/primary link) may match further apart
   w_entity: 0.45               # weight of entity Jaccard
   w_tokens: 0.55               # weight of IDF-weighted token cosine
+  lead_merge: true               # 2026-11-28 tightened lead-entity merge pass; false = greedy clusters only
   threshold: 0.42              # >= joins a cluster
   dedupe_threshold: 0.5        # stricter when matching older posts (48h, no time window)
   community_title_jaccard: 0.8  # !android check: normalized-headline word Jaccard >= this = already posted

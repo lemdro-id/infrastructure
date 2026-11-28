@@ -701,6 +701,187 @@ class ClusteringAndScoringFollowupTests(PosterTestCase):
         self.assertIn("privacy", privacy.flags)
 
 
+class LeadMergeGateTests(PosterTestCase):
+    """2026-11-28 tightening: #66's lead-entity merge glued unrelated stories
+    (Android Auto AOD bug + adapter deal, Fold 8 deals + Fold 6 patch, S25 ban +
+    flagship fans, iPhone Duo + AirDrop). Each must stay split now."""
+
+    def full_pipeline(self, rows: list[tuple[str, str]], spread: float = 0.25) -> list[poster.Cluster]:
+        items = [
+            self.item(title, outlet, published=self.now - timedelta(hours=5 - i * spread))
+            for i, (outlet, title) in enumerate(rows)
+        ]
+        sim = poster.prepare(items, self.cfg)
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        for cl in clusters:
+            poster.score_cluster(cl, self.cfg, self.now)
+        return clusters
+
+    def assert_not_merged(self, clusters: list[poster.Cluster], *titles: str) -> None:
+        for cl in clusters:
+            have = [t for t in titles if any(t == it.title for it in cl.items)]
+            self.assertLessEqual(len(have), 1, f"merged unrelated stories: {have}")
+            self.assertEqual(cl.parts, [], cl.merge_why)
+
+    def test_c006_android_auto_aod_bug_vs_adapter_deal(self) -> None:
+        rows = [
+            ("valnet", "Your Pixel's always-on display is going dark with Android Auto"),
+            ("9to5", "The best wireless Android Auto + CarPlay adapter I\u2019ve used gets a rare discount for Black Friday"),
+            ("androidheadlines", "Pixel phones have another bug, this time with Android Auto and AOD"),
+        ]
+        self.assertIsNone(poster.title_lead_entity(rows[0][1]))  # product line, not a lead
+        clusters = self.full_pipeline(rows)
+        self.assert_not_merged(clusters, rows[0][1], rows[1][1])
+        self.assertFalse(any(c.big for c in clusters if len(c.outlets) < 3))
+
+    def test_c008_fold_8_deals_vs_fold_6_patch(self) -> None:
+        rows = [
+            ("9to5", "Samsung\u2019s biggest Galaxy Z Fold 8 discounts yet are live, up to $900 for some"),
+            ("androidheadlines", "Galaxy Z Fold 6 and Flip 6 November 2026 Patch Is Here \u2014 179 Fixes Included"),
+            ("droidlife", "Galaxy Z Fold 8 and Z Fold 8 Ultra Hit $450 Off for Black Friday Without Trade-In"),
+            ("androidheadlines", "Galaxy Z Fold 8 just hit $1,499, and RAM prices are why I wouldn't wait"),
+            ("9to5", "I\u2019m so glad I didn\u2019t give up on the Galaxy Z Fold 8"),
+            ("valnet", "The Samsung Galaxy Z Fold 8 is at its lowest price ever, now $1,499 on Amazon"),
+        ]
+        for _, title in rows:
+            self.assertIsNone(poster.title_lead_entity(title), title)
+        clusters = self.full_pipeline(rows)
+        patch = [c for c in clusters if any("Patch Is Here" in it.title for it in c.items)]
+        self.assertEqual(len(patch), 1)
+        self.assertEqual(len(patch[0].items), 1, "Fold 6 patch story must stay on its own")
+
+    def test_c090_s25_ban_vs_flagship_choice_paralysis(self) -> None:
+        rows = [
+            ("valnet", "Samsung's Galaxy S25 and S25 Ultra could be banned in the US after a patent ruling"),
+            ("phonearena", "2027\u2019s flagship phone releases will give us Samsung and Apple fans choice paralysis"),
+            ("phonearena", "The Galaxy S25 Ultra could soon disappear from US store shelves"),
+            ("future", "Galaxy S25 Ultra could disappear from US shelves after Samsung loses patent battle"),
+        ]
+        clusters = self.full_pipeline(rows)
+        fans = [c for c in clusters if any("choice paralysis" in it.title for it in c.items)]
+        self.assertEqual(len(fans), 1)
+        self.assertEqual(len(fans[0].items), 1, "flagship-fans opinion piece must not join the S25 ban story")
+
+    def test_c098_apple_foldable_vs_airdrop_howto(self) -> None:
+        rows = [
+            ("phonearena", "Think iPhone Duo is expensive? Apple is working on a $5000 foldable"),
+            ("yahoo", "Why AirDrop isn't working on your Apple devices (and how to fix it)"),
+        ]
+        self.assertIsNone(poster.title_lead_entity(rows[0][1]))  # Apple is a company
+        clusters = self.full_pipeline(rows)
+        self.assertEqual(len(clusters), 2)
+        self.assert_not_merged(clusters, rows[0][1], rows[1][1])
+
+    def test_c025_chatgpt_calls_texts_merges(self) -> None:
+        # Live 2026-11-28 11:00 PT: two single-outlet clusters, same story.
+        rows = [
+            ("gsmarena", "ChatGPT for Android could soon make calls and send texts"),
+            ("androidheadlines", "ChatGPT Could Soon Control Your Android Calls, SMS, and Music Playback Without Opening the App"),
+        ]
+        a, b = (self.item(title, outlet, published=self.now - timedelta(hours=4 + i * 0.5))
+                for i, (outlet, title) in enumerate(rows))
+        window = timedelta(hours=float(self.cfg["clustering"]["window_hours"]))
+        merged = poster.merge_lead_noun_clusters(
+            [poster.Cluster(items=[a]), poster.Cluster(items=[b])], window)
+        self.assertEqual(len(merged), 1)
+        cl = merged[0]
+        poster.score_cluster(cl, self.cfg, self.now)
+        self.assertEqual(sorted(cl.outlets), ["androidheadlines", "gsmarena"])
+        self.assertIn("lead=chatgpt", cl.merge_why)
+        self.assertFalse(cl.big)  # 2 outlets, rumor: never BIG
+
+    def test_lead_must_be_specific_and_two_long_nouns_shared(self) -> None:
+        for title in (
+            "Samsung Galaxy S25 patent ruling", "Apple foldable", "Google Pixel leak", "Amazon Kindle deal",
+            "Android Auto bug", "One UI 9.5 battery fix", "Galaxy AI features", "ColorOS 17 swap", "Gemini update",
+        ):
+            self.assertIsNone(poster.title_lead_entity(title), title)
+        self.assertEqual(poster.title_lead_entity("ChatGPT calls on Android"), "chatgpt")
+        self.assertEqual(poster.title_lead_entity("Samsung adds WhatsApp widget"), "whatsapp")
+        # Never the lead, its compacted/stemmed form, short words, or filler.
+        it = self.item("ChatGPT us z work calls Android voice")
+        nouns = poster.item_key_nouns(it, "chatgpt")
+        self.assertEqual(nouns, {"call", "android", "voic"})
+        for bad in ("us", "z", "work", "chatgpt"):
+            self.assertNotIn(bad, nouns)
+        lead_android_auto = poster.item_key_nouns(self.item("Android Auto bug hits Maps"), "android auto")
+        self.assertNotIn("androidauto", lead_android_auto)
+        self.assertNotIn("auto", lead_android_auto)
+
+        window = timedelta(hours=6)
+        base = self.now - timedelta(hours=3)
+        one = self.item("ChatGPT adds calls", "gsmarena", published=base)
+        two = self.item("ChatGPT adds calls elsewhere", "phonearena", published=base)
+        self.assertIsNone(poster._pair_merge_why(one, two, window, None))  # one shared noun
+        three = self.item("ChatGPT voice calls reach Android", "valnet", published=base)
+        four = self.item("ChatGPT voice calls on Android arrive", "androidheadlines", published=base)
+        self.assertIn("shared=android,call,voic", poster._pair_merge_why(three, four, window, None))
+
+    def test_framing_and_model_numbers_block_a_merge(self) -> None:
+        window = timedelta(hours=6)
+        base = self.now - timedelta(hours=3)
+
+        def pair(t1: str, t2: str):
+            return (self.item(t1, "gsmarena", published=base), self.item(t2, "valnet", published=base))
+
+        a, b = pair("ChatGPT voice calls reach Android", "ChatGPT voice calls land on Android")
+        self.assertEqual(len(poster.merge_lead_noun_clusters(
+            [poster.Cluster(items=[a]), poster.Cluster(items=[b])], window)), 1)
+        for flag in ("deal", "opinion", "listicle"):
+            a, b = pair("ChatGPT voice calls reach Android", "ChatGPT voice calls land on Android")
+            b.flags[flag] = flag
+            out = poster.merge_lead_noun_clusters([poster.Cluster(items=[a]), poster.Cluster(items=[b])], window)
+            self.assertEqual(len(out), 2, flag)
+
+        p10, p11 = pair("ChatGPT voice calls reach Pixel 10 Android", "ChatGPT voice calls reach Pixel 11 Android")
+        self.assertIsNone(poster._pair_merge_why(p10, p11, window, None))
+        same_a, same_b = pair("ChatGPT voice calls reach Pixel 10 Android", "ChatGPT voice calls land on Pixel 10 Android")
+        self.assertIsNotNone(poster._pair_merge_why(same_a, same_b, window, None))
+
+        class GuardSim:
+            def score(self, a, b):
+                return 0.3, "ent=0.40 tok=0.30 resid=0.01 guard(same-product,different-story)"
+
+        self.assertIsNone(poster._pair_merge_why(same_a, same_b, window, GuardSim()))
+
+    def test_merged_cluster_is_not_big_on_merge_derived_outlets_alone(self) -> None:
+        window = timedelta(hours=6)
+        base = self.now - timedelta(hours=3)
+        rows = [
+            ("gsmarena", "ChatGPT voice calls reach Android"),
+            ("valnet", "ChatGPT voice calls land on Android"),
+            ("phonearena", "ChatGPT voice calls come to Android"),
+        ]
+        parts = [poster.Cluster(items=[self.item(t, o, published=base)]) for o, t in rows]
+        merged = poster.merge_lead_noun_clusters(parts, window)
+        self.assertEqual(len(merged), 1)
+        cl = merged[0]
+        poster.score_cluster(cl, self.cfg, self.now)
+        self.assertEqual(len(cl.outlets), 3)
+        self.assertGreaterEqual(cl.score, 6)
+        self.assertFalse(cl.big, "3 single-outlet parts: BIG would rest on the merge alone")
+        # Same story with one genuine 2-outlet part may still be BIG.
+        part2 = poster.Cluster(items=[self.item(rows[0][1], rows[0][0], published=base),
+                                      self.item("ChatGPT voice calls reach Android users", "yahoo", published=base)])
+        part3 = poster.Cluster(items=[self.item(rows[2][1], rows[2][0], published=base)])
+        merged2 = poster.merge_lead_noun_clusters([part2, part3], window)
+        self.assertEqual(len(merged2), 1)
+        poster.score_cluster(merged2[0], self.cfg, self.now)
+        self.assertEqual(len(merged2[0].outlets), 3)
+        self.assertTrue(merged2[0].big)
+
+    def test_lead_merge_can_be_disabled_in_config(self) -> None:
+        self.assertTrue(self.cfg["clustering"]["lead_merge"])
+        items = [self.item("ChatGPT for Android could soon make calls and send texts", "gsmarena"),
+                 self.item("ChatGPT Could Soon Control Your Android Calls, SMS, and Music Playback Without Opening the App",
+                           "androidheadlines")]
+        sim = poster.prepare(items, self.cfg)
+        off = dict(self.cfg["clustering"], lead_merge=False)
+        on = poster.cluster_items(items, sim, self.cfg["clustering"])
+        split = poster.cluster_items(items, sim, off)
+        self.assertLessEqual(len(on), len(split))
+
+
 class ConfigTests(PosterTestCase):
     def test_feed_urls_from_the_2026_11_27_audit(self) -> None:
         by_id = {s["id"]: s for s in self.cfg["sources"]}
