@@ -24,7 +24,7 @@ v1 posted its 5/day cap right after the 00:00 PT reset, oldest candidates first.
    - +2.0 if an official source is in it.
    - +1 per keyword class, max +2.
    - Framing penalties (deal, listicle, opinion, and the rest) come from the median article.
-   - **Rumor (−2.5) applies only when every title in the cluster is a rumor.** If any outlet reports the story as fact, a "Could Soon" or "reportedly" headline does not penalize the cluster, and the story can still be big. **Privacy (+3) still applies when any title matches.** Rumor terms include `could`, `may`, `might`, `cooking up`, `said to`, `rumored`, and `tipped`. Bare `may` does not match a month name (`in May 2026`, `May 15`, `this May`).
+   - **Rumor (−2.5) applies only when every title in the cluster is a rumor.** If any outlet reports the story as fact, a "Could Soon" or "reportedly" headline does not penalize the cluster, and the story can still be big. **Privacy (+3) still applies when any title matches.** Rumor terms include `could soon`, `may soon`, `might soon`, `cooking up`, `said to`, `rumored`/`rumoured`, and `tipped`. `reportedly` still counts. Bare `could`, `may`, and `might` do not (`could be banned`, `may get`).
    - −2.0 per recent post on the same product in the last 36 h (topic fatigue, applied for up to two posts; big stories are exempt).
    - **Big** = 3 or more independent outlets and a score of 6 or more. Rumors and how-tos are never big. Deals and sponsored posts are never posted (`hard_exclude`), including `flash sale`, `cuts the price` / `cuts price`, `lowest price` / `lowest-ever price`, `20% off`, and `deal`/`deals`. Word boundaries keep `ideal` and `dealing` from matching.
 5. **Dedupe (48 h):**

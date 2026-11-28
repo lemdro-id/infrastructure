@@ -314,26 +314,54 @@ class FramingTests(PosterTestCase):
         # 1 outlet (+2) + launches (+1) + rumor (-2.5) + single-source extra (-2).
         self.assertAlmostEqual(cl.score, -1.5, places=2)
 
-    def test_bare_hedges_and_month_may(self) -> None:
+    def test_phrase_hedges_not_bare_modals(self) -> None:
         rumors = [
-            "Samsung may announce a foldable phone",
-            "Samsung could announce a foldable phone",
-            "Samsung might announce a foldable phone",
+            "WhatsApp could soon add eSIM support on Android",
+            "WhatsApp may soon add eSIM support on Android",
+            "WhatsApp might soon add eSIM support on Android",
             "Samsung is cooking up a foldable phone",
             "Samsung said to launch a foldable phone",
             "Pixel foldable rumored for next year",
+            "Pixel foldable rumoured for next year",
             "Pixel foldable tipped for next year",
+            "Samsung reportedly launches a new handset",
         ]
         for title in rumors:
             self.assertIn("rumor", self.flags(title), title)
-        months = [
+        not_rumors = [
+            "Samsung may announce a foldable phone",
+            "Samsung could announce a foldable phone",
+            "Samsung might announce a foldable phone",
+            "Pixel may get a new feature",
             "Galaxy event in May 2026",
             "Galaxy event on May 15",
             "Samsung event this May",
             "Early May Pixel preview",
         ]
-        for title in months:
+        for title in not_rumors:
             self.assertNotIn("rumor", self.flags(title), title)
+
+    def test_single_outlet_could_be_banned_is_not_a_rumor(self) -> None:
+        # AP: "could be banned" is a patent ruling, not a product rumor.
+        # Bare could/may/might must not apply the -2.5 (or the single-source extra).
+        banned = "Samsung Galaxy S25 and S25 Ultra could be banned in the US after a patent ruling"
+        fact = "Samsung Galaxy S25 and S25 Ultra banned in the US after a patent ruling"
+        banned_cl = self.cluster([self.item(banned, "ap")])
+        fact_cl = self.cluster([self.item(fact, "ap")])
+        self.assertNotIn("rumor", banned_cl.flags)
+        self.assertAlmostEqual(banned_cl.score, fact_cl.score, places=2)
+
+        soon = self.cluster([self.item("WhatsApp Could Soon Let You Buy Travel eSIMs")])
+        self.assertIn("rumor", soon.flags)
+        # 1 outlet (+2) + rumor (-2.5) + single-source extra (-2).
+        self.assertAlmostEqual(soon.score, -2.5, places=2)
+
+        cooking = self.cluster([self.item("Google might be cooking up a new Pixel feature")])
+        self.assertIn("rumor", cooking.flags)
+        self.assertAlmostEqual(cooking.score, -2.5, places=2)
+
+        may_get = self.cluster([self.item("Pixel may get a new feature")])
+        self.assertNotIn("rumor", may_get.flags)
 
     def test_regulatory_fine_only(self) -> None:
         for title in (

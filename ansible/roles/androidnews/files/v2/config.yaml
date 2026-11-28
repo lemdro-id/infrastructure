@@ -133,14 +133,15 @@ scoring:
       points: -2.5
       patterns:
         - '\b(leak|leaked|leaks|leaker|rumou?r(ed|s)?|tipped|allegedly|unconfirmed|reportedly|codenamed?|renders?|prototype|fcc|spotted|hints? at|teases?|apk ?teardown|teardown)\b'
-        - '\b(could soon|may soon|might (be|get|see|bring|launch)|could (bring|give|unlock|launch|tell|have)|is working on|is testing|preparing to|is building)\b'
+        # could/may/might count in "soon" phrases (might soon is the added one).
+        # Bare could/may/might do not: "could be banned" is not a rumor.
+        - '\b(could soon|may soon|might soon|might (be|get|see|bring|launch)|could (bring|give|unlock|launch|tell|have)|is working on|is testing|preparing to|is building)\b'
         - '\b(could start|may finally|is working on)\b'
-        # Hedge verbs (replaces the queued hedge fix). Does not match "will get" / "you can now get".
-        - '\b(may|might|could|expected to) (soon |finally )?(shift|debut|launch|land|end|arrive|come|drop|switch|skip|ditch|change|feature|offer|cost|bring|get)\b'
-        # Bare hedges. rumored/tipped are also in the leak alternation above.
-        # "may" is month-guarded: "in May 2026", "May 15", "this May" are not rumors.
-        - '\b(?:could|might|cooking up|said to|rumou?red|tipped)\b'
-        - '(?<!\bin )(?<!\bthis )(?<!\bnext )(?<!\blast )(?<!\bearly )(?<!\blate )(?<!\bmid )(?<!\bfrom )(?<!\bby )(?<!\buntil )(?<!\bbefore )(?<!\bafter )(?<!\bduring )(?<!\bof )(?<!\bthrough )(?<!\b\d )(?<!\b\d\d )\bmay\b(?!\s+\d)'
+        # "expected to" still hedges. may/might/could were removed from this
+        # alternation, so "may get" is not a rumor. Does not match "will get".
+        - '\bexpected to (soon |finally )?(shift|debut|launch|land|end|arrive|come|drop|switch|skip|ditch|change|feature|offer|cost|bring|get)\b'
+        # Phrase hedges. rumored/tipped/reportedly are also in the leak alternation above.
+        - '\b(?:cooking up|said to|rumou?red|tipped)\b'
     ai_feature:
       points: -2
       patterns: ['\b(gemini|ai mode|smart repl(y|ies)|agentic|ai-powered)\b']
