@@ -6,7 +6,7 @@ v1 posted its 5/day cap right after the 00:00 PT reset, oldest candidates first.
 
 ## What it does each poll (cron every 15 min)
 
-1. **Fetch** 20 feeds (`config.yaml → sources`): official Google, Android Developers, LineageOS, Samsung Newsroom and the security bulletins, plus news outlets. Each source has:
+1. **Fetch** 21 feeds (`config.yaml → sources`): official Google, Android Developers, Android Studio, LineageOS, Samsung Newsroom and the security bulletins, plus news outlets. Each source has:
    - `outlet`: the owner group. Same owner counts as one outlet: Android Police and XDA are both Valnet.
    - `role`: `post` (may be the linked source) or `corroborate` (only counts toward coverage).
 2. **Classify** each article:
@@ -101,15 +101,16 @@ Watch `v2/poster.log`. A poll takes about 7–10 s; most of that is fetching fee
 
    v1 doesn't read Lemmy for its cap. On the day of the rollback it may post up to 5 more, but its URL dedupe against !android stops reposts.
 
-## Feeds checked 2026-11-27
+## Feeds checked 2026-11-27 and 2026-11-28
 
-Live audit of the Google and Android Developers feeds, plus one addition:
+Live audit of the Google and Android Developers feeds, plus additions:
 
 | source | result |
 |---|---|
-| `keyword-android` | `https://blog.google/products/android/rss/` returned 301. v2 now uses the canonical `https://blog.google/products-and-platforms/platforms/android/rss/`. |
+| `keyword-android` | Canonical `https://blog.google/products-and-platforms/platforms/android/rss/` returns 200. Newest item is still 18 Nov 2026 17:00 UTC (The Gemini app on lower-memory Android devices). Broader blog.google feeds have newer posts, but they are Search/Photos/Workspace, not Android. `stale_hours` is 336 (14 days). |
 | `keyword-devices` | `https://blog.google/products-and-platforms/devices/rss/` returned 200 with no redirect. Unchanged. `stale_hours` stays 336. |
-| `android-developers` | `https://android-developers.googleblog.com/atom.xml` returned 302. v2 now uses `https://developer.android.com/static/blog/atom.xml`. |
+| `android-developers` | Canonical `https://developer.android.com/static/blog/atom.xml` returns 200. Newest *published* entry is 2026-11-19T00:00:00Z (18 Nov 16:00 PST). Feed-level `<updated>` of 27 Nov is a document touch, not a new post. `stale_hours` is 336. |
+| `android-studio` | Added `https://androidstudio.googleblog.com/feeds/posts/default` (official). Fetch on 28 Nov 2026 returned items newer than 18 Nov; newest was Android Studio Stingray 1 Canary 4 (26 Nov 20:54 PST). Canary titles are excluded via `require_pattern`; stable, RC, and patch posts can still post. |
 | `lineageos` | Added `https://lineageos.org/feed.xml` as an official source with `stale_hours: 2160` (90 days). This is a proposal: set `enabled: false`, or drop the source. |
 
 ## Tuning notes

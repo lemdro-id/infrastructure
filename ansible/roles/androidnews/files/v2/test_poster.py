@@ -628,6 +628,79 @@ class LogTests(PosterTestCase):
         self.assertNotIn("tiny side note", text)
 
 
+class ClusteringAndScoringFollowupTests(PosterTestCase):
+    """Nov 28 follow-up: ChatGPT-for-Android split, ai_feature misfire."""
+
+    CHATGPT_TITLES = (
+        ("authority-media", "ChatGPT is eyeing Gemini's job on Android, with ability to make calls, send texts, and more"),
+        ("gsmarena", "ChatGPT for Android could soon make calls and send texts"),
+        ("phonearena", "ChatGPT is coming for Gemini's biggest advantage on Android"),
+        ("valnet", "Future ChatGPT update could make Gemini on Android redundant"),
+    )
+
+    def test_chatgpt_android_calls_texts_is_one_four_outlet_cluster(self) -> None:
+        # Live 2026-11-28 split: AA+GSMArena scored 2.0 as one cluster,
+        # PhoneArena+Android Police scored 2.0 as another. Same lead entity
+        # (ChatGPT) and key noun (Gemini / calls+texts). Merged they are
+        # 4 outlets; ai_feature must not fire just because Gemini is the foil.
+        items = [
+            self.item(title, outlet, published=self.now - timedelta(hours=4 - i * 0.25))
+            for i, (outlet, title) in enumerate(self.CHATGPT_TITLES)
+        ]
+        sim = poster.prepare(items, self.cfg)
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        self.assertEqual(len(clusters), 1, [([it.title[:50] for it in cl.items], cl.outlets) for cl in clusters])
+        poster.score_cluster(clusters[0], self.cfg, self.now)
+        cl = clusters[0]
+        self.assertEqual(sorted(cl.outlets), ["authority-media", "gsmarena", "phonearena", "valnet"])
+        self.assertNotIn("ai_feature", cl.flags)
+        self.assertEqual(cl.score, 8.0)
+        self.assertEqual(cl.breakdown[0], "4 outlet(s) x2.0")
+        self.assertTrue(cl.big)
+
+        to_post, decided = self.poll(items)
+        self.assertEqual(len(to_post), 1, self.explain(decided, to_post))
+        self.assertEqual(len(to_post[0].outlets), 4)
+        self.assertTrue(to_post[0].big)
+        self.assertIn("POST (big)", to_post[0].decision)
+
+    def test_coloros_phone_swap_does_not_merge_with_coloros_subscription(self) -> None:
+        # Sharing ColorOS 17 alone is not enough: these are different stories.
+        swap = [
+            self.item("The OnePlus ColorOS 17 update is proving to be a disappointment for fans", "9to5"),
+            self.item("OnePlus Wants to Swap Out Google's Phone and Calendar Apps on ColorOS 17", "androidheadlines"),
+        ]
+        other = [
+            self.item("ColorOS 17 AI features will require a subscription plan", "authority-media"),
+            self.item("OnePlus 15 ColorOS 17 can automatically unlock your PC", "phonearena"),
+        ]
+        # Compare already-formed clusters: the new lead+noun pass must not
+        # union two different ColorOS 17 stories. (Pairwise similarity on a
+        # tiny ColorOS-only corpus is a poor stand-in for a full poll.)
+        window = timedelta(hours=float(self.cfg["clustering"]["window_hours"]))
+        merged = poster.merge_lead_noun_clusters(
+            [poster.Cluster(items=swap), poster.Cluster(items=other)], window)
+        self.assertEqual(len(merged), 2, [([it.title[:60] for it in cl.items]) for cl in merged])
+        titles = {tuple(sorted(it.title for it in cl.items)) for cl in merged}
+        self.assertIn(tuple(sorted(it.title for it in swap)), titles)
+        self.assertIn(tuple(sorted(it.title for it in other)), titles)
+
+    def test_ai_feature_skips_gemini_as_a_competitor_only(self) -> None:
+        # Misfire: Gemini is the incumbent being challenged.
+        vs = self.item("ChatGPT is eyeing Gemini's job on Android, with ability to make calls, send texts, and more")
+        self.assertNotIn("ai_feature", vs.flags)
+        redundant = self.item("Future ChatGPT update could make Gemini on Android redundant")
+        self.assertNotIn("ai_feature", redundant.flags)
+        # Real Gemini/AI-feature fluff still takes the -2. Weight is unchanged.
+        fluff = self.item("The Gemini app is now available on lower-memory Android devices")
+        self.assertIn("ai_feature", fluff.flags)
+        self.assertEqual(fluff.flags["ai_feature"].lower(), "gemini")
+        # Existing reserved-slot privacy story still combines privacy + Gemini penalty.
+        privacy = self.item("Samsung privacy tool for Gemini")
+        self.assertIn("ai_feature", privacy.flags)
+        self.assertIn("privacy", privacy.flags)
+
+
 class ConfigTests(PosterTestCase):
     def test_feed_urls_from_the_2026_11_27_audit(self) -> None:
         by_id = {s["id"]: s for s in self.cfg["sources"]}
@@ -644,12 +717,19 @@ class ConfigTests(PosterTestCase):
             by_id["android-developers"]["url"],
             "https://developer.android.com/static/blog/atom.xml",
         )
+        self.assertEqual(by_id["keyword-android"]["stale_hours"], 336)
+        self.assertEqual(by_id["android-developers"]["stale_hours"], 336)
+        studio = by_id["android-studio"]
+        self.assertEqual(studio["url"], "https://androidstudio.googleblog.com/feeds/posts/default")
+        self.assertTrue(studio["official"])
+        self.assertTrue(studio["enabled"])
+        self.assertIn("Canary", studio["require_pattern"])
         lineage = by_id["lineageos"]
         self.assertEqual(lineage["url"], "https://lineageos.org/feed.xml")
         self.assertEqual(lineage["stale_hours"], 2160)
         self.assertTrue(lineage["official"])
         self.assertTrue(lineage["enabled"])
-        self.assertEqual(sum(1 for s in self.cfg["sources"] if s.get("enabled", True)), 20)
+        self.assertEqual(sum(1 for s in self.cfg["sources"] if s.get("enabled", True)), 21)
 
     def test_role_installs_an_explicit_file_list(self) -> None:
         tasks = yaml.safe_load(TASKS_PATH.read_text())
