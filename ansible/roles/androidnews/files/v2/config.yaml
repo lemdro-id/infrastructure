@@ -203,7 +203,11 @@ filters:
 # priority: 2 = preferred link when several outlets have the story.
 sources:
   # 2026-11-27: /products/android/rss/ returns 301. This is the canonical URL.
-  - {id: keyword-android, name: Google Keyword (Android), url: 'https://blog.google/products-and-platforms/platforms/android/rss/', official: true, outlet: google, role: post, priority: 3, enabled: true}
+  # 2026-11-28: URL is live (200, no redirect) but the Android Keyword tag has
+  # not published since 18 Nov 2026 17:00 UTC. stale_hours 336 (14 days), same
+  # as keyword-devices. Broader blog.google feeds were checked; post-Nov-18
+  # items are Search/Photos/Workspace, not Android. See android-studio below.
+  - {id: keyword-android, name: Google Keyword (Android), url: 'https://blog.google/products-and-platforms/platforms/android/rss/', official: true, outlet: google, role: post, priority: 3, enabled: true, stale_hours: 336}
   # 2026-11-21: keyword-pixel (devices/pixel) replaced by the parent Devices feed (a superset:
   # Pixel, Pixel Watch, Fitbit, Nest/Home, Google Health). keyword-wear dropped: ~2 posts/year,
   # newest Jun 16. Google News query feeds were tested and rejected (news.google.com redirect
@@ -211,7 +215,16 @@ sources:
   # 2026-11-27 audit: this URL already returns 200 with no redirect. Left unchanged (stale_hours 336).
   - {id: keyword-devices, name: Google Keyword (Devices), url: 'https://blog.google/products-and-platforms/devices/rss/', official: true, outlet: google, role: post, priority: 3, enabled: true, stale_hours: 336}
   # 2026-11-27: android-developers.googleblog.com/atom.xml returns 302. This is the canonical URL.
-  - {id: android-developers, name: Android Developers Blog, url: 'https://developer.android.com/static/blog/atom.xml', official: true, outlet: google, role: post, priority: 3, enabled: true}
+  # 2026-11-28: URL is live. Newest *published* entry is 2026-11-19T00:00:00Z
+  # ("Expanding Android developer verification in 2027") = 18 Nov 16:00 PST.
+  # Feed-level <updated> (27 Nov) is a document touch, not a new post.
+  # stale_hours 336 so a quiet official blog is not flagged every poll.
+  - {id: android-developers, name: Android Developers Blog, url: 'https://developer.android.com/static/blog/atom.xml', official: true, outlet: google, role: post, priority: 3, enabled: true, stale_hours: 336}
+  # 2026-11-28: official Android Studio release blog. Fetch 2026-11-28 confirmed
+  # items newer than 18 Nov (newest: Stingray 1 Canary 4, 26 Nov 20:54 PST).
+  # Canary titles are dropped via require_pattern (stable / RC / patch still post).
+  - {id: android-studio, name: Android Studio Release Updates, url: 'https://androidstudio.googleblog.com/feeds/posts/default', official: true, outlet: google, role: post, priority: 3, enabled: true,
+     require_pattern: 'Android Studio(?!.*\bCanary\b)'}
   # 2026-11-27 proposal: official LineageOS feed. Posts are infrequent, so stale_hours
   # is 2160 (90 days). Set enabled: false or delete this source to drop it.
   - {id: lineageos, name: LineageOS, url: 'https://lineageos.org/feed.xml', official: true, outlet: lineageos, role: post, priority: 3, enabled: true, stale_hours: 2160}

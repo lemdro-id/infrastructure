@@ -574,6 +574,15 @@ def collect_items(config: dict, now: datetime, cache_dir: Path | None = None, of
 # --------------------------------------------------------------------------
 
 
+# Competing assistants mentioned alongside Gemini: the story is platform
+# competition, not a Gemini/AI-feature announcement.
+AI_FEATURE_COMPETITORS = re.compile(
+    r"\b(chatgpt|chat gpt|openai|claude|anthropic|copilot|apple intelligence|"
+    r"siri|alexa|grok|meta ai)\b",
+    re.I,
+)
+
+
 class Classifier:
     def __init__(self, config: dict) -> None:
         sc = config["scoring"]
@@ -597,6 +606,13 @@ class Classifier:
                 if m:
                     item.flags[cat] = m.group(0)
                     break
+        # Bare "Gemini" in a ChatGPT-vs-Gemini (or similar) headline is the
+        # competitor being displaced, not an AI-feature announcement.
+        # The -2 weight is unchanged; only this misfire is cleared.
+        if "ai_feature" in item.flags:
+            hit = item.flags["ai_feature"]
+            if re.search(r"\bgemini\b", hit, re.I) and AI_FEATURE_COMPETITORS.search(hay):
+                del item.flags["ai_feature"]
         for p in self.bonus_res:
             m = p.search(hay)
             if m:
@@ -780,7 +796,125 @@ def cluster_items(items: list[Item], sim: Similarity, cfg: dict) -> list[Cluster
             clusters.append(Cluster(items=[it]))
     for n, cl in enumerate(clusters):
         cl.cid = f"c{n:03d}"
-    return clusters
+    return merge_lead_noun_clusters(clusters, window)
+
+
+def title_lead_entity(title: str) -> str | None:
+    """First distinctive named entity in the headline.
+
+    Company names are skipped when a product or app also appears, so
+    "OnePlus Wants to Swap Out Google's Phone ... ColorOS 17" leads with
+    ColorOS, not OnePlus.
+    """
+    text = html.unescape(title or "").replace("\u2019", "'").replace("\u2018", "'")
+    first_company = None
+    for m in NAMED_RE.finditer(text):
+        ent = norm_entity(m.group(1))
+        if ent in COMPANY_ENTITIES:
+            if first_company is None:
+                first_company = ent
+            continue
+        return ent
+    if first_company:
+        return first_company
+    strong = strong_entities(text)
+    return next(iter(sorted(strong))) if strong else None
+
+
+def item_key_nouns(item: Item, lead: str | None) -> set[str]:
+    """Distinctive nouns for a headline, used to merge split clusters.
+
+    rare_stems already drops generic Android-news and product-line words
+    (including "gemini" as a product line). Named non-company entities
+    other than the lead are added back so "ChatGPT ... Gemini's job" and
+    "ChatGPT ... make Gemini ... redundant" still share a noun.
+    """
+    nouns = set(rare_stems(item.title))
+    for e in item.weak | item.strong:
+        if e in COMPANY_ENTITIES or (lead and e == lead):
+            continue
+        nouns.add(e)
+        if " " not in e:
+            nouns.add(stem(e))
+    if lead:
+        nouns.discard(lead)
+        nouns.discard(stem(lead))
+        for part in lead.split():
+            nouns.discard(part)
+            nouns.discard(stem(part))
+        # "coloros17" is the lead "coloros" plus a version, not a second noun.
+        nouns = {n for n in nouns if not (n.startswith(lead) or lead.startswith(n))}
+    return {n for n in nouns if n and not VERSION_RE.match(n) and not n.isdigit()}
+
+
+def merge_lead_noun_clusters(clusters: list[Cluster], window: timedelta) -> list[Cluster]:
+    """Union clusters that share a lead entity and at least one key noun.
+
+    Pairwise similarity can split one story when some outlets describe a
+    capability (calls and texts) and others describe the competitor
+    (Gemini). Outlet count must be taken across the merged story before
+    scoring.
+    """
+    if len(clusters) < 2:
+        return clusters
+
+    leads: list[set[str]] = []
+    nouns: list[set[str]] = []
+    for cl in clusters:
+        cl_leads: set[str] = set()
+        cl_nouns: set[str] = set()
+        for it in cl.items:
+            lead = title_lead_entity(it.title)
+            if lead:
+                cl_leads.add(lead)
+            cl_nouns |= item_key_nouns(it, lead)
+        leads.append(cl_leads)
+        nouns.append(cl_nouns)
+
+    parent = list(range(len(clusters)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def same_window(a: Cluster, b: Cluster) -> bool:
+        for ia in a.items:
+            if not ia.published:
+                continue
+            for ib in b.items:
+                if ib.published and abs(ia.published - ib.published) <= window:
+                    return True
+        return False
+
+    for i in range(len(clusters)):
+        if not leads[i] or not nouns[i]:
+            continue
+        for j in range(i + 1, len(clusters)):
+            if not (leads[i] & leads[j] and nouns[i] & nouns[j]):
+                continue
+            if not same_window(clusters[i], clusters[j]):
+                continue
+            a, b = find(i), find(j)
+            if a != b:
+                parent[b] = a
+
+    groups: dict[int, list[Cluster]] = {}
+    for i, cl in enumerate(clusters):
+        groups.setdefault(find(i), []).append(cl)
+    out: list[Cluster] = []
+    for members in groups.values():
+        if len(members) == 1:
+            out.append(members[0])
+            continue
+        items = [it for m in members for it in m.items]
+        items.sort(key=lambda it: it.published or datetime.min.replace(tzinfo=timezone.utc))
+        out.append(Cluster(items=items))
+    out.sort(key=lambda cl: cl.first_published)
+    for n, cl in enumerate(out):
+        cl.cid = f"c{n:03d}"
+    return out
 
 
 # --------------------------------------------------------------------------
