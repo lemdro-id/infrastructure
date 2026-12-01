@@ -133,11 +133,18 @@ scoring:
     rumor:
       points: -2.5
       patterns:
+        # Case-insensitive (Classifier compiles with re.I). leak/leaks/leaked
+        # match as whole words. "memory leak" / "data leak" are cleared in code.
         - '\b(leak|leaked|leaks|leaker|rumou?r(ed|s)?|tipped|allegedly|unconfirmed|reportedly|codenamed?|renders?|prototype|fcc|spotted|hints? at|teases?|apk ?teardown|teardown)\b'
         # could/may/might count in "soon" phrases (might soon is the added one).
         # Bare could/may/might do not: "could be banned" is not a rumor.
         - '\b(could soon|may soon|might soon|might (be|get|see|bring|launch)|could (bring|give|unlock|launch|tell|have)|is working on|is testing|preparing to|is building)\b'
         - '\b(could start|may finally|is working on)\b'
+        # "Could Be Hiding" (design teasers) and "may/could/might debut".
+        - '\bcould be hiding\b'
+        - '\b(?:could|may|might) debut\b'
+        # "could face a delay", but not legal "could face a ban/lawsuit/patent ruling".
+        - '\bcould face\b(?!.*\b(?:bans?|lawsuits?|fines?|courts?|patents?|antitrust|rulings?|legal)\b)'
         # "expected to" still hedges. may/might/could were removed from this
         # alternation, so "may get" is not a rumor. Does not match "will get".
         - '\bexpected to (soon |finally )?(shift|debut|launch|land|end|arrive|come|drop|switch|skip|ditch|change|feature|offer|cost|bring|get)\b'
@@ -145,7 +152,12 @@ scoring:
         - '\b(?:cooking up|said to|rumou?red|tipped)\b'
     ai_feature:
       points: -2
-      patterns: ['\b(gemini|ai mode|smart repl(y|ies)|agentic|ai-powered)\b']
+      patterns:
+        - '\b(gemini|ai mode|smart repl(y|ies)|agentic|ai-powered)\b'
+        # "AI upgrade", "AI features", "AI agents", etc. Bare "AI" does not
+        # match, so "opt out of AI training" and "as AI Eats Up Memory" stay clean.
+        - '\bai[- ]?(upgrades?|features?|agents?|tools?|assistant|watermark|rollouts?|overhaul)\b'
+        - '\b(?:galaxy|moto|google|on-device) ai\b'
     review:
       points: -1
       patterns: ['\b(review|hands-on|first impressions|initial review)\b']

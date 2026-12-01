@@ -586,6 +586,31 @@ AI_FEATURE_COMPETITORS = re.compile(
     re.I,
 )
 
+# "leak" is a hard rumor signal except in software/security "memory/data leak".
+RUMOR_LEAK_WORD = re.compile(r"\bleak(?:s|ed|er)?\b", re.I)
+RUMOR_LEAK_FALSE_POSITIVE = re.compile(
+    r"\b(?:memory|data|security|oil|gas)\s+leak(?:s|ed)?\b",
+    re.I,
+)
+# Soft hedges (could soon, reportedly, is working on) still require every
+# title to be rumor-framed. Hard leak terms apply if any title matches, so a
+# second outlet writing the same leak without the word "leak" does not drop
+# the -2.5.
+HARD_RUMOR_HIT = re.compile(
+    r"\b(?:leak(?:s|ed|er)?|rumou?r(?:ed|s)?|allegedly|unconfirmed|"
+    r"(?:apk ?)?teardown|renders?|prototype)\b",
+    re.I,
+)
+
+
+def _leak_hit_is_false_positive(title: str) -> bool:
+    """True when every leak/leaks/leaked in the title is a memory/data leak."""
+    leaks = list(RUMOR_LEAK_WORD.finditer(title))
+    if not leaks:
+        return False
+    fps = [m.span() for m in RUMOR_LEAK_FALSE_POSITIVE.finditer(title)]
+    return all(any(s <= m.start() and m.end() <= e for s, e in fps) for m in leaks)
+
 
 class Classifier:
     def __init__(self, config: dict) -> None:
@@ -610,6 +635,9 @@ class Classifier:
                 if m:
                     item.flags[cat] = m.group(0)
                     break
+        # "memory leak" / "data leak" are not product-rumor leaks.
+        if "rumor" in item.flags and RUMOR_LEAK_WORD.search(item.flags["rumor"]) and _leak_hit_is_false_positive(hay):
+            del item.flags["rumor"]
         # Bare "Gemini" in a ChatGPT-vs-Gemini (or similar) headline is the
         # competitor being displaced, not an AI-feature announcement.
         # The -2 weight is unchanged; only this misfire is cleared.
@@ -1033,7 +1061,16 @@ def score_cluster(cl: Cluster, cfg: dict, now: datetime) -> None:
     best = eligible[(len(eligible) - 1) // 2]
     flags = {k: v for k, v in best.flags.items() if not k.startswith("_") and k in pen_pts}
     all_rumor = bool(cl.items) and all("rumor" in i.flags for i in cl.items)
-    if not all_rumor:
+    hard_rumor_item = next(
+        (i for i in cl.items if "rumor" in i.flags and HARD_RUMOR_HIT.search(i.flags["rumor"])),
+        None,
+    )
+    # Soft hedges still need every title. A hard leak term on any title keeps
+    # the penalty even if a second outlet omits the word "leak".
+    if hard_rumor_item:
+        if "rumor" not in flags:
+            flags["rumor"] = hard_rumor_item.flags["rumor"]
+    elif not all_rumor:
         flags.pop("rumor", None)
     elif "rumor" not in flags:
         for i in cl.items:
@@ -1044,6 +1081,12 @@ def score_cluster(cl: Cluster, cfg: dict, now: datetime) -> None:
         for i in cl.items:
             if "privacy" in i.flags:
                 flags["privacy"] = i.flags["privacy"]
+                break
+    # AI-feature fluff: any title, after the ChatGPT-vs-Gemini item-level skip.
+    if "ai_feature" not in flags:
+        for i in cl.items:
+            if "ai_feature" in i.flags:
+                flags["ai_feature"] = i.flags["ai_feature"]
                 break
     pen = sum(pen_pts[k] for k in flags)
     rumor = "rumor" in flags
@@ -1449,7 +1492,7 @@ def decide(
             hits = sum(1 for r in recent_ents if ents & r)
             if hits:
                 cl.score = round(cl.score + fat_pts * min(hits, 2), 2)
-                cl.breakdown.append(f"topic fatigue x{min(hits, 2)} {fat_pts * min(hits, 2):+g}")
+                cl.breakdown.append(f"topic_fatigue x{min(hits, 2)} {fat_pts * min(hits, 2):+g}")
     # Fill mode: on a slow day, after `fill_after_hours` without any post,
     # clean single-source stories (score >= fill_min_score, no penalties) may post.
     fill_after = float(sched.get("fill_after_hours") or 0)
