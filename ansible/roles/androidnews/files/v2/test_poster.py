@@ -923,5 +923,158 @@ class ConfigTests(PosterTestCase):
         self.assertNotIn("test_poster.py", v2["loop"])
 
 
+class ChangeCPenaltyTests(PosterTestCase):
+    """Change C bugs: rumor leak matching, ai_feature coverage, topic_fatigue log token."""
+
+    def flags(self, title: str) -> dict:
+        return self.item(title).flags
+
+    def test_leak_titles_are_rumors_case_insensitive(self) -> None:
+        for title in (
+            "New leak says vivo X500 Ultra will use a 1/1.12-inch telephoto sensor",
+            "Samsung Galaxy S27 and S27+ color options leak",
+            "Samsung Galaxy A58's chipset leaks",
+            "Leaked Pixel 11 renders",
+            "LEAK: Pixel 11 camera details",
+            "New LEAK says the Pixel fold is coming",
+        ):
+            self.assertIn("rumor", self.flags(title), title)
+            self.assertRegex(self.flags(title)["rumor"], r"(?i)leak")
+
+    def test_memory_and_data_leak_are_not_rumors(self) -> None:
+        for title in (
+            "Android 16 memory leak drains Pixel batteries",
+            "A data leak exposes Pixel user records",
+            "Security leak in the Play Store app",
+        ):
+            self.assertNotIn("rumor", self.flags(title), title)
+
+    def test_new_hedges_could_be_hiding_may_debut_could_face(self) -> None:
+        hiding = "Samsung's Latest Video Could Be Hiding One UI 10 Design Hints — and It Looks Great"
+        self.assertIn("rumor", self.flags(hiding))
+        self.assertRegex(self.flags(hiding)["rumor"], r"(?i)could be hiding")
+        for title in (
+            "Pixel 11 may debut in August",
+            "Galaxy S27 could debut at Unpacked",
+            "Nothing Phone 4 might debut next month",
+            "Galaxy S27 could face a delay",
+        ):
+            self.assertIn("rumor", self.flags(title), title)
+        # Legal "could face a ban" stays in the "could be banned" bucket.
+        patent = "Samsung’s Galaxy S25 series could face a US sales ban over a camera patent"
+        self.assertNotIn("rumor", self.flags(patent))
+        self.assertNotIn("rumor", self.flags(
+            "Samsung Galaxy S25 and S25 Ultra could be banned in the US after a patent ruling"))
+
+    def test_hard_leak_survives_a_non_hedged_cluster_mate(self) -> None:
+        # Live 2026-11-30: GSMArena leak + PhoneArena writeup posted at score 4
+        # because all-rumor dropped the -2.5. Hard leak terms must stick.
+        vivo = self.cluster([
+            self.item("New leak says vivo X500 Ultra will use a 1/1.12-inch telephoto sensor", "gsmarena"),
+            self.item("The Vivo X500 Ultra with a bigger zoom sensor than its main cam will put Samsung and Apple to shame", "phonearena"),
+        ])
+        self.assertIn("rumor", vivo.flags)
+        self.assertEqual(vivo.flags["rumor"].lower(), "leak")
+        # 2 outlets (+4) + rumor (-2.5) = 1.5, below post_min_score.
+        self.assertAlmostEqual(vivo.score, 1.5, places=2)
+        self.assertFalse(vivo.big)
+
+        s27 = self.cluster([
+            self.item("Samsung Galaxy S27 and S27+ color options leak", "gsmarena"),
+            self.item("Galaxy S27 and S27+ Are Coming in at Least Four Colors — Trade Records Just Confirmed Them", "androidheadlines"),
+        ])
+        self.assertIn("rumor", s27.flags)
+        self.assertAlmostEqual(s27.score, 1.5, places=2)
+
+        # Soft hedge + factual title still does not penalize the cluster.
+        mixed = self.cluster([
+            self.item("WhatsApp is adding eSIM support on Android", "9to5"),
+            self.item("WhatsApp Could Soon add eSIM support on Android", "androidheadlines"),
+        ])
+        self.assertNotIn("rumor", mixed.flags)
+
+        # Both titles already use leak words: still a rumor (and only once).
+        a58 = self.cluster([
+            self.item("Samsung Galaxy A58's chipset leaks", "gsmarena"),
+            self.item("Samsung Galaxy A58 Leak Suggests Recycled Exynos Chip with a Minor Speed Bump", "androidheadlines"),
+        ])
+        self.assertIn("rumor", a58.flags)
+        self.assertAlmostEqual(a58.score, 1.5, places=2)
+
+    def test_ai_feature_matches_upgrade_features_agents_and_motorola(self) -> None:
+        moto = "Motorola's big AI upgrade is rolling out to 21 phones, but is yours one of them?"
+        self.assertIn("ai_feature", self.flags(moto))
+        self.assertRegex(self.flags(moto)["ai_feature"], r"(?i)ai upgrade")
+        moto_cl = self.cluster([self.item(moto, "phonearena")])
+        self.assertIn("ai_feature", moto_cl.flags)
+        # 1 outlet (+2) + rolling out (+1) + ai_feature (-2) = 1, below post_min_score.
+        self.assertAlmostEqual(moto_cl.score, 1.0, places=2)
+
+        for title in (
+            "Here’s how much OnePlus could charge you for using ColorOS 17’s AI features",
+            "Samsung Is Bringing AI Agents to Good Lock in One UI 9.5",
+            "Samsung is building a private AI cloud that could make Galaxy AI far more powerful",
+        ):
+            self.assertIn("ai_feature", self.flags(title), title)
+
+        # Bare "AI" / "AI training" are not ai_feature fluff.
+        self.assertNotIn("ai_feature", self.flags(
+            "Google Search will let you opt out of AI training while keeping your history"))
+        self.assertNotIn("ai_feature", self.flags(
+            "Global Smartphone Shipments Are Heading for a Record Drop in 2026 as AI Eats Up Memory Supply"))
+
+        # Any-title: a Gemini headline in the cluster still applies -2.
+        mixed = self.cluster([
+            self.item("Samsung could let you turn off the AI watermark on your Galaxy AI-edited photos", "authority-media"),
+            self.item("Samsung May Finally Let You Turn Off the Annoying AI Watermark on Edited Photos Like Gemini", "androidheadlines"),
+        ])
+        self.assertIn("ai_feature", mixed.flags)
+        # 2 outlets (+4) + ai_feature (-2). "AI watermark" or "Galaxy AI" or Gemini.
+        self.assertAlmostEqual(mixed.score, 2.0, places=2)
+
+        # Competitor skip is unchanged.
+        vs = self.item("ChatGPT is eyeing Gemini's job on Android, with ability to make calls, send texts, and more")
+        self.assertNotIn("ai_feature", vs.flags)
+
+    def test_topic_fatigue_applies_and_logs_underscore_token(self) -> None:
+        first = self.item("Pixel 10 camera update starts rolling out", "9to5",
+                          published=self.now - timedelta(hours=8))
+        strong, _weak = poster.entities(first.title)
+        self.assertTrue(strong)
+        posted = [{
+            "title": first.title,
+            "url": first.url,
+            "norm_url": first.norm_url,
+            "cluster_urls": [first.norm_url],
+            "toks": poster.tokens(first.title),
+            "strong": sorted(strong),
+            "weak": [],
+            "evs": [],
+            "primary_links": [],
+            "posted_at": (self.now - timedelta(hours=6)).isoformat(),
+            "when": (self.now - timedelta(hours=6)).isoformat(),
+            "by": "AndroidNews(v2)",
+            "source": "v2",
+        }]
+        follow = self.item("Pixel 10 gets a new battery calibration tool", "androidheadlines",
+                           published=self.now - timedelta(hours=4))
+        _to_post, decided = self.poll([follow], posted=posted)
+        cl = next(c for c in decided if follow in c.items)
+        self.assertTrue(any(part.startswith("topic_fatigue ") for part in cl.breakdown), cl.breakdown)
+        # 1 outlet (+2) + topic_fatigue (-2). No keyword needed for the assertion.
+        self.assertIn("topic_fatigue x1 -2", cl.breakdown)
+        # A big story with the same product is exempt.
+        big_items = [
+            self.item("Pixel 10 officially launches worldwide", outlet,
+                      published=self.now - timedelta(hours=4))
+            for outlet in ("9to5", "engadget", "yahoo")
+        ]
+        # "launches" keyword + 3 outlets = 8, BIG, so no topic_fatigue.
+        _to_post, decided = self.poll(big_items, posted=posted)
+        big = next(c for c in decided if len(c.items) >= 3)
+        self.assertTrue(big.big, self.explain(decided, _to_post))
+        self.assertFalse(any("topic_fatigue" in part for part in big.breakdown), big.breakdown)
+
+
 if __name__ == "__main__":
     unittest.main()
