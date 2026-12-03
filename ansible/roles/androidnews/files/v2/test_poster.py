@@ -445,6 +445,90 @@ class Pixel11FalseDedupeTests(PosterTestCase):
         self.assertIn(str(HILIGHT_POST_ID), hit)
 
 
+# Live titles from the 2026-12-03 hardware-stem false-dedupe: the Xiaomi 18
+# official-launch cluster (AA/AC/AH, score 7 BIG) was skipped as already in
+# !android against Mustachius_Grumpius's iPhone 18 Pro Max vs Oppo Find X10
+# Pro Max camera-comparison video on rare stems "18, camera".
+XIAOMI_18_AA = (
+    "It’s official: Xiaomi 18 launches later this month with two 200MP cameras"
+)
+XIAOMI_18_AC = (
+    "Xiaomi 18 revealed with camera specs to match the Pro, minus the rear screen"
+)
+XIAOMI_18_AH = (
+    "Xiaomi 18 Brings Two 200MP Leica Cameras to Xiaomi's Standard Flagship"
+)
+IPHONE_OPPO_CAMERA = (
+    "TechTablets - iPhone 18 Pro Max Vs Oppo Find X10 Pro Max (New Camera U"
+)
+IPHONE_OPPO_POST_ID = 49321806
+
+
+class Xiaomi18FalseDedupeTests(PosterTestCase):
+    """post 49321806, 2026-12-03: number + hardware-word false dedupe."""
+
+    def test_xiaomi_18_does_not_match_iphone_oppo_camera_video(self) -> None:
+        self.assertEqual(poster.title_brand_families(XIAOMI_18_AA), {"xiaomi"})
+        self.assertEqual(poster.title_brand_families(XIAOMI_18_AC), {"xiaomi"})
+        self.assertEqual(poster.title_brand_families(XIAOMI_18_AH), {"xiaomi"})
+        self.assertEqual(poster.title_brand_families(IPHONE_OPPO_CAMERA), {"apple", "oppo"})
+        for title in (XIAOMI_18_AA, XIAOMI_18_AC, XIAOMI_18_AH):
+            self.assertTrue(poster.title_brand_conflict(title, IPHONE_OPPO_CAMERA), title)
+            self.assertEqual(poster.rare_stem_overlap(title, IPHONE_OPPO_CAMERA), set(), title)
+            self.assertLess(poster.title_jaccard(title, IPHONE_OPPO_CAMERA), 0.4, title)
+
+    def test_genuine_xiaomi_18_camera_stories_still_dedupe(self) -> None:
+        # Same official launch, different outlets: 18+camera is enough when
+        # both headlines are Xiaomi, and 18+200mp+camera still matches too.
+        self.assertEqual(
+            poster.rare_stem_overlap(XIAOMI_18_AA, XIAOMI_18_AC),
+            {"18", "camera"},
+        )
+        shared = poster.rare_stem_overlap(XIAOMI_18_AA, XIAOMI_18_AH)
+        self.assertIn("18", shared)
+        self.assertIn("200mp", shared)
+        self.assertIn("camera", shared)
+
+        incoming = poster.Cluster(items=[
+            self.item(XIAOMI_18_AH, "androidheadlines", url="https://news.example/xiaomi-ah"),
+        ])
+        posted = self.record(
+            XIAOMI_18_AA, by="AndroidNews", post_id=49918001,
+            url="https://news.example/xiaomi-aa",
+        )
+        hit = poster.dedupe_hit(incoming, [posted], ZeroSim(), 0.5, "we posted")
+        self.assertIn("rare stems", hit)
+        self.assertIn("18", hit)
+        community = poster.community_hit(incoming, [posted], ZeroSim(), 0.5, 0.8)
+        self.assertIn("rare stems", community)
+        self.assertIn("49918001", community)
+
+    def test_xiaomi_18_cluster_is_not_already_in_android_against_iphone_video(self) -> None:
+        items = [
+            self.item(XIAOMI_18_AA, "authority-media", url="https://news.example/xiaomi-aa"),
+            self.item(XIAOMI_18_AC, "valnet", url="https://news.example/xiaomi-ac"),
+            self.item(XIAOMI_18_AH, "androidheadlines", url="https://news.example/xiaomi-ah"),
+        ]
+        cl = poster.Cluster(items=items)
+        human = self.record(
+            IPHONE_OPPO_CAMERA, by="Mustachius_Grumpius", post_id=IPHONE_OPPO_POST_ID,
+            url="https://lemdro.id/post/49321806",
+        )
+        self.assertIsNone(poster.community_hit(cl, [human], ZeroSim(), 0.5, 0.8))
+        self.assertIsNone(poster.dedupe_hit(cl, [human], ZeroSim(), 0.5, "we posted"))
+
+        to_post, clusters = self.poll(items, lemmy=[human])
+        xiaomi_cls = [
+            c for c in clusters
+            if any(it.title in {XIAOMI_18_AA, XIAOMI_18_AC, XIAOMI_18_AH} for it in c.items)
+        ]
+        self.assertTrue(xiaomi_cls, self.explain(clusters, to_post))
+        for cl in xiaomi_cls:
+            if cl.skip:
+                self.assertNotIn(str(IPHONE_OPPO_POST_ID), cl.skip, cl.skip)
+                self.assertNotIn("rare stems", cl.skip, cl.skip)
+
+
 class FramingTests(PosterTestCase):
     def flags(self, title: str) -> dict:
         return self.item(title).flags
