@@ -255,6 +255,196 @@ class RareStemTests(PosterTestCase):
         self.assertIn("same story sim", hit)
 
 
+# Live titles from the 2026-12-03 false-dedupe: the GrapheneOS Pixel 11
+# security story clustered with an unrelated delivery story, then the
+# combined cluster was skipped as already in !android against the HiLight
+# LED post on rare stems "11, important".
+GRAPHENEOS_PIXEL11 = (
+    "Pixel 11 gains the missing security feature that held back GrapheneOS support"
+)
+PIXEL11_DELIVERY = "Your Pixel 11 delivery might be missing its most important part"
+HILIGHT_LED = (
+    "Google Pixel 11 Pro's HiLight HiLight LED can now light up for important messages"
+)
+HILIGHT_AA = (
+    "Pixel 11 Pro owners get Priority notifications with HiLight support in latest Android 17 beta"
+)
+HILIGHT_DL = "Pixel 11 Pro HiLight is Getting This New Feature Soon"
+GRAPHENEOS_PIXEL11_OTHER = (
+    "GrapheneOS support is coming to Pixel 11 after it gains a key security feature"
+)
+HILIGHT_POST_ID = 49352894
+
+
+class Pixel11FalseDedupeTests(PosterTestCase):
+    """c124 / post 49352894, 2026-12-03: number + generic-word false dedupe."""
+
+    def _pixel_corpus(self) -> list[poster.Item]:
+        # Includes the S27 "miss out" headline that bumped residual cosine
+        # for "miss" over resid_min in the live 03:30 PT run.
+        now = self.now
+        rows = [
+            (GRAPHENEOS_PIXEL11, "authority-media", 8.4),
+            (PIXEL11_DELIVERY, "valnet", 4.0),
+            (HILIGHT_LED, "valnet", 28.0),
+            (HILIGHT_AA, "authority-media", 33.0),
+            (HILIGHT_DL, "droidlife", 23.0),
+            ("Samsung rolls out One UI 9.5 Beta 2 for Galaxy S26 series", "authority-media", 30.0),
+            ("Google announces Gemini 4 Live to power Gemini Live, Android XR, & more", "9to5", 21.0),
+            ("OpenAI expands ChatGPT Dots to Europe as new capabilities arrive", "9to5", 24.0),
+            ("Google Calculator 10.0 starts rolling out currency & unit conversions on Android", "9to5", 20.0),
+            ("Samsung's Galaxy S27 might miss out on the Ultra's bold new feature", "valnet", 8.0),
+            ("Carrier-locked Galaxy A25 5G models are now getting Android 17-based One UI 9 in the US", "authority-media", 7.0),
+            ("nubia S3 unveiled with a 120Hz screen and 50MP camera", "gsmarena", 5.0),
+        ]
+        items = []
+        for title, outlet, hours in rows:
+            items.append(self.item(title, outlet, published=now - timedelta(hours=hours),
+                                   url=f"https://news.example/{outlet}/{hours}"))
+        return items
+
+    def test_rare_stems_do_not_match_on_eleven_plus_generic_words(self) -> None:
+        self.assertEqual(poster.rare_stem_overlap(GRAPHENEOS_PIXEL11, PIXEL11_DELIVERY), set())
+        self.assertEqual(poster.rare_stem_overlap(GRAPHENEOS_PIXEL11, HILIGHT_LED), set())
+        self.assertEqual(poster.rare_stem_overlap(PIXEL11_DELIVERY, HILIGHT_LED), set())
+        # "support"+"11" against the other HiLight headline is the same class of miss.
+        self.assertEqual(poster.rare_stem_overlap(GRAPHENEOS_PIXEL11, HILIGHT_AA), set())
+        self.assertNotIn("important", poster.rare_stems(PIXEL11_DELIVERY))
+        self.assertNotIn("miss", poster.rare_stems(GRAPHENEOS_PIXEL11))
+        self.assertNotIn("part", poster.rare_stems(PIXEL11_DELIVERY))
+
+    def test_number_plus_distinctive_word_still_matches(self) -> None:
+        # A bare number plus a generic leftover does not match.
+        self.assertEqual(
+            poster.rare_stem_overlap(
+                "Your Pixel 11 delivery might be missing its most important part",
+                "Pixel 11 update adds an important missing part",
+            ),
+            set(),
+        )
+        # A distinctive word plus a number still matches (same HiLight story).
+        self.assertEqual(
+            poster.rare_stem_overlap(HILIGHT_LED, HILIGHT_DL),
+            {"11", "hilight"},
+        )
+        # 3 rare stems may still include a version number (One UI 9.5 / S26).
+        self.assertEqual(
+            poster.rare_stem_overlap(
+                "Samsung rolls out One UI 9.5 Beta 2 for Galaxy S26 series",
+                "Galaxy S26 series receives second One UI 9.5 beta update",
+            ),
+            {"9.5", "beta", "s26"},
+        )
+
+    def test_grapheneos_does_not_cluster_with_delivery(self) -> None:
+        items = self._pixel_corpus()
+        sim = poster.prepare(items, self.cfg)
+        g = next(it for it in items if it.title == GRAPHENEOS_PIXEL11)
+        d = next(it for it in items if it.title == PIXEL11_DELIVERY)
+        s, why = sim.score(g, d)
+        self.assertIn("guard(same-product,different-story)", why, why)
+        self.assertLess(s, self.cfg["clustering"]["threshold"], f"{s:.3f} {why}")
+        self.assertIsNone(poster._pair_merge_why(
+            g, d, timedelta(hours=float(self.cfg["clustering"]["window_hours"])), sim))
+
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        g_cl = [cl for cl in clusters if any(it.title == GRAPHENEOS_PIXEL11 for it in cl.items)]
+        d_cl = [cl for cl in clusters if any(it.title == PIXEL11_DELIVERY for it in cl.items)]
+        self.assertEqual(len(g_cl), 1)
+        self.assertEqual(len(d_cl), 1)
+        self.assertIsNot(g_cl[0], d_cl[0], "GrapheneOS clustered with the delivery story")
+        self.assertEqual([it.title for it in g_cl[0].items], [GRAPHENEOS_PIXEL11])
+        self.assertEqual([it.title for it in d_cl[0].items], [PIXEL11_DELIVERY])
+        self.assertEqual(g_cl[0].parts, [])
+        self.assertEqual(d_cl[0].parts, [])
+
+    def test_neither_is_already_in_android_against_hilight(self) -> None:
+        items = self._pixel_corpus()
+        sim = poster.prepare(items, self.cfg)
+        hilight = self.record(
+            HILIGHT_LED, by="AndroidNews", post_id=HILIGHT_POST_ID,
+            url="https://lemdro.id/post/49352894",
+        )
+        hilight["toks"] = poster.tokens(HILIGHT_LED)
+        hilight["strong"] = sorted(poster.entities(HILIGHT_LED)[0])
+        hilight["weak"] = sorted(poster.entities(HILIGHT_LED)[1])
+
+        for title, outlet in (
+            (GRAPHENEOS_PIXEL11, "authority-media"),
+            (PIXEL11_DELIVERY, "valnet"),
+        ):
+            it = next(i for i in items if i.title == title)
+            cl = poster.Cluster(items=[it])
+            self.assertIsNone(
+                poster.community_hit(cl, [hilight], sim, 0.5, 0.8),
+                f"{title!r} skipped against HiLight",
+            )
+            self.assertIsNone(
+                poster.dedupe_hit(cl, [hilight], sim, 0.5, "we posted"),
+                f"{title!r} state-deduped against HiLight",
+            )
+
+        to_post, clusters = self.poll(
+            items, lemmy=[hilight], now=self.now,
+        )
+        g_cl = next(c for c in clusters if any(it.title == GRAPHENEOS_PIXEL11 for it in c.items))
+        d_cl = next(c for c in clusters if any(it.title == PIXEL11_DELIVERY for it in c.items))
+        self.assertIsNot(g_cl, d_cl)
+        for cl, label in ((g_cl, "GrapheneOS"), (d_cl, "delivery")):
+            if cl.skip:
+                self.assertNotIn("49352894", cl.skip, f"{label} skip={cl.skip!r}")
+                self.assertNotIn("rare stems", cl.skip, f"{label} skip={cl.skip!r}")
+
+    def test_genuine_same_story_duplicates_still_dedupe(self) -> None:
+        # Same GrapheneOS story under a second headline still rare-stem matches.
+        shared = poster.rare_stem_overlap(GRAPHENEOS_PIXEL11, GRAPHENEOS_PIXEL11_OTHER)
+        self.assertIn("grapheneo", shared)
+        self.assertIn("security", shared)
+        incoming = poster.Cluster(items=[
+            self.item(GRAPHENEOS_PIXEL11_OTHER, "valnet", url="https://news.example/g2"),
+        ])
+        posted = self.record(
+            GRAPHENEOS_PIXEL11, by="AndroidNews", post_id=49900001,
+            url="https://news.example/g1",
+        )
+        hit = poster.dedupe_hit(incoming, [posted], ZeroSim(), 0.5, "we posted")
+        self.assertIn("rare stems", hit)
+        self.assertIn("grapheneo", hit)
+        community = poster.community_hit(incoming, [posted], ZeroSim(), 0.5, 0.8)
+        self.assertIn("rare stems", community)
+        self.assertIn("49900001", community)
+
+        # Same HiLight story across outlets still clusters, and a later
+        # outlet is recognized as already in !android (rare stems 11+hilight).
+        items = [
+            self.item(HILIGHT_LED, "valnet", published=self.now - timedelta(hours=5),
+                      url="https://news.example/hilight-ap"),
+            self.item(HILIGHT_DL, "droidlife", published=self.now - timedelta(hours=4),
+                      url="https://news.example/hilight-dl"),
+            self.item(HILIGHT_AA, "authority-media", published=self.now - timedelta(hours=6),
+                      url="https://news.example/hilight-aa"),
+        ]
+        sim = poster.prepare(items, self.cfg)
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        hilight_cls = [
+            cl for cl in clusters if any("HiLight" in it.title or "Hilight" in it.title for it in cl.items)
+        ]
+        members = {it.title for cl in hilight_cls for it in cl.items}
+        self.assertIn(HILIGHT_LED, members)
+        self.assertIn(HILIGHT_DL, members)
+        self.assertTrue(any(len(cl.items) >= 2 for cl in hilight_cls), members)
+
+        posted = self.record(HILIGHT_LED, by="AndroidNews", post_id=HILIGHT_POST_ID,
+                             url="https://lemdro.id/post/49352894")
+        later = poster.Cluster(items=[
+            self.item(HILIGHT_DL, "droidlife", url="https://news.example/hilight-dl-2"),
+        ])
+        hit = poster.community_hit(later, [posted], ZeroSim(), 0.5, 0.8)
+        self.assertIn("rare stems", hit)
+        self.assertIn("hilight", hit)
+        self.assertIn(str(HILIGHT_POST_ID), hit)
+
+
 class FramingTests(PosterTestCase):
     def flags(self, title: str) -> dict:
         return self.item(title).flags

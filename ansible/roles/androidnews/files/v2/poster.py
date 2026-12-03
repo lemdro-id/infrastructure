@@ -19,7 +19,9 @@ What changed from v1:
     ordinary post per poll still apply.
   * 48h dedupe by normalized URL, by story cluster, and by rare headline
     stems (3+ shared, or 2+ with one stem of 5+ characters), against our own
-    state and against recent !android posts (human and bot).
+    state and against recent !android posts (human and bot). Generic leftovers
+    (important, missing, part, support) are ignored, so 11+important does not
+    match.
 
 Posts use the original headline and link only. No generated summaries.
 Default is --dry-run. Real posting needs --post and $ANDROIDNEWS_PASSWORD.
@@ -213,6 +215,17 @@ _GENERIC_HEADLINE_SURFACES = (
     "play", "store",
 )
 GENERIC_STEMS = frozenset(stem(w) for w in _GENERIC_HEADLINE_SURFACES)
+
+# Adjectives/nouns that survive STOPWORDS and GENERIC_STEMS but still
+# shouldn't identify a story. "Pixel 11" plus "missing" / "important" /
+# "part" must not merge or dedupe unrelated stories about the same phone.
+_WEAK_HEADLINE_SURFACES = (
+    "important", "importance",
+    "missing", "missed", "miss",
+    "part", "parts",
+    "support", "supports", "supported",
+)
+WEAK_STEMS = frozenset(stem(w) for w in _WEAK_HEADLINE_SURFACES)
 
 
 # Product-line anchors. A strong entity is an anchor plus the model words /
@@ -779,14 +792,18 @@ class Similarity:
             # Over-merge guard for launch days: a shared product/version alone
             # ("One UI 9.5") is not enough. Need overlap beyond the entity words.
             ent_words = {t for t in set(ta) | set(tb) if any(t and t in e for e in shared_strong)}
-            ra = [t for t in ta if t not in ent_words]
-            rb = [t for t in tb if t not in ent_words]
+            # Weak leftovers ("miss", "important", "part") are not evidence
+            # that two same-product headlines are the same story.
+            ra = [t for t in ta if t not in ent_words and t not in WEAK_STEMS]
+            rb = [t for t in tb if t not in ent_words and t not in WEAK_STEMS]
             rc = self.tok_cos(ra, rb)
             why += f" resid={rc:.2f}"
             if ea & eb and rc >= c["event_resid_min"]:
                 sim += c["event_bonus"]
                 why += f" +event({','.join(sorted(ea & eb))})"
-            elif rc < c["resid_min"] and tc < c["guard_tok_max"]:
+            elif rc < c["resid_min"] and (tc < c["guard_tok_max"] or not (set(ra) & set(rb))):
+                # Always guard when there is no contentful residual overlap,
+                # even if product-name tokens alone inflated tok_cos.
                 sim = min(sim, c["threshold"] - 0.01)
                 why += " guard(same-product,different-story)"
         return sim, why
@@ -1375,18 +1392,22 @@ def title_jaccard(a: str, b: str) -> float:
 def rare_stems(title: str) -> set[str]:
     """Stemmed headline words that can identify a story.
 
-    Stopwords are already gone (tokens()). Generic Android-news words and
-    company / product-line words are removed too, so two Galaxy Ultra headlines
-    do not match on galaxy+ultra alone.
+    Stopwords are already gone (tokens()). Generic Android-news words,
+    company / product-line words, and weak leftovers (important, missing,
+    part, support) are removed too, so two Galaxy Ultra headlines do not
+    match on galaxy+ultra alone, and two Pixel 11 headlines do not match
+    on 11+important or 11+support. A distinctive word plus a number
+    (11+hilight) can still match.
     """
-    return {t for t in tokens(title) if t not in GENERIC_STEMS}
+    return {t for t in tokens(title) if t not in GENERIC_STEMS and t not in WEAK_STEMS}
 
 
 def rare_stem_overlap(a: str, b: str) -> set[str]:
     """Shared rare stems when the titles are the same story, else empty.
 
     Match on 3+ rare stems, or on 2+ when at least one stem is 5+ characters
-    (developer+address, privat+cloud, trad+secret).
+    (developer+address, privat+cloud, trad+secret, 11+hilight). Weak
+    leftovers have already been stripped, so 11+important does not match.
     """
     shared = rare_stems(a) & rare_stems(b)
     if len(shared) >= 3 or (len(shared) >= 2 and any(len(s) >= 5 for s in shared)):
