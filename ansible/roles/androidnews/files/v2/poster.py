@@ -18,10 +18,12 @@ What changed from v1:
     stories also skip the min gap. Quiet hours, the hard cap, and one
     ordinary post per poll still apply.
   * 48h dedupe by normalized URL, by story cluster, and by rare headline
-    stems (3+ shared, or 2+ with one stem of 5+ characters), against our own
-    state and against recent !android posts (human and bot). Generic leftovers
-    (important, missing, part, support) are ignored, so 11+important does not
-    match.
+    stems (3+ shared, or 2+ with one distinctive stem of 5+ characters), against
+    our own state and against recent !android posts (human and bot). Generic
+    leftovers (important, missing, part, support) are ignored, so 11+important
+    does not match. A model number plus a generic hardware word (18+camera) is
+    not enough unless the titles share a brand family, and titles that name
+    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match.
 
 Posts use the original headline and link only. No generated summaries.
 Default is --dry-run. Real posting needs --post and $ANDROIDNEWS_PASSWORD.
@@ -226,6 +228,70 @@ _WEAK_HEADLINE_SURFACES = (
     "support", "supports", "supported",
 )
 WEAK_STEMS = frozenset(stem(w) for w in _WEAK_HEADLINE_SURFACES)
+
+# Hardware/spec nouns that survive STOPWORDS, GENERIC_STEMS, and WEAK_STEMS
+# but still should not identify a story when paired only with a number.
+# Kept out of WEAK_STEMS so same-brand camera coverage can still match on
+# 18+camera, and so clustering residual cosine is unchanged.
+_HARDWARE_HEADLINE_SURFACES = (
+    "camera", "cameras",
+    "display", "displays",
+    "screen", "screens",
+    "battery", "batteries",
+    "charge", "charger", "chargers", "charging", "charges", "charged",
+    "design", "designs",
+    "price", "prices", "pricing",
+)
+HARDWARE_STEMS = frozenset(stem(w) for w in _HARDWARE_HEADLINE_SURFACES)
+
+# Canonical brand families for the rare-stem conflict guard. A headline
+# that names Xiaomi is not the same story as one that names iPhone/Oppo,
+# even if they share "18" and "camera". Aliases keep "iPhone" and "Apple"
+# in the same family so genuine duplicates still match.
+_BRAND_ALIASES = {
+    "apple": "apple", "iphone": "apple", "ipad": "apple",
+    "samsung": "samsung", "galaxy": "samsung",
+    "google": "google", "pixel": "pixel",
+    "motorola": "motorola", "moto": "motorola", "razr": "motorola",
+    "xiaomi": "xiaomi", "redmi": "xiaomi", "poco": "xiaomi",
+    "oneplus": "oneplus",
+    "huawei": "huawei",
+    "oppo": "oppo",
+    "vivo": "vivo",
+    "honor": "honor",
+    "realme": "realme",
+    "sony": "sony",
+    "microsoft": "microsoft",
+    "amazon": "amazon",
+    "meta": "meta",
+    "nokia": "nokia",
+    "lenovo": "lenovo",
+    "asus": "asus",
+    "zte": "zte",
+    "nothing phone": "nothing",
+    "fairphone": "fairphone",
+}
+_BRAND_RE = re.compile(
+    r"\b(" + "|".join(re.escape(n) for n in sorted(_BRAND_ALIASES, key=len, reverse=True)) + r")\b",
+    re.I,
+)
+
+
+def title_brand_families(title: str) -> set[str]:
+    """Canonical phone/OEM brand families named in a headline."""
+    text = html.unescape(title or "").replace("\u2019", "'").replace("\u2018", "'")
+    return {_BRAND_ALIASES[m.group(1).lower()] for m in _BRAND_RE.finditer(text)}
+
+
+def title_brand_conflict(a: str, b: str) -> bool:
+    """True when both titles name brands and those families do not overlap."""
+    ba, bb = title_brand_families(a), title_brand_families(b)
+    return bool(ba) and bool(bb) and ba.isdisjoint(bb)
+
+
+def _number_stem(tok: str) -> bool:
+    """Bare numbers and numeric specs (18, 11, 9.5, 200mp), not model codes (s26)."""
+    return bool(tok) and (tok[0].isdigit() or bool(VERSION_RE.match(tok)))
 
 
 # Product-line anchors. A strong entity is an anchor plus the model words /
@@ -1396,8 +1462,9 @@ def rare_stems(title: str) -> set[str]:
     company / product-line words, and weak leftovers (important, missing,
     part, support) are removed too, so two Galaxy Ultra headlines do not
     match on galaxy+ultra alone, and two Pixel 11 headlines do not match
-    on 11+important or 11+support. A distinctive word plus a number
-    (11+hilight) can still match.
+    on 11+important or 11+support. Hardware nouns (camera, display, screen)
+    stay in this set; rare_stem_overlap decides whether they are enough.
+    A distinctive word plus a number (11+hilight) can still match.
     """
     return {t for t in tokens(title) if t not in GENERIC_STEMS and t not in WEAK_STEMS}
 
@@ -1405,12 +1472,26 @@ def rare_stems(title: str) -> set[str]:
 def rare_stem_overlap(a: str, b: str) -> set[str]:
     """Shared rare stems when the titles are the same story, else empty.
 
-    Match on 3+ rare stems, or on 2+ when at least one stem is 5+ characters
-    (developer+address, privat+cloud, trad+secret, 11+hilight). Weak
-    leftovers have already been stripped, so 11+important does not match.
+    Match on 3+ rare stems, or on 2+ when at least one distinctive
+    (non-hardware, non-numeric) stem is 5+ characters (developer+address,
+    privat+cloud, trad+secret, 11+hilight). Weak leftovers have already
+    been stripped, so 11+important does not match. A number plus a generic
+    hardware word (18+camera) is not enough on its own, but is allowed when
+    the titles share a brand family, so two Xiaomi 18 camera stories still
+    match. Disjoint brand families (Xiaomi vs iPhone/Oppo) never match.
     """
+    if title_brand_conflict(a, b):
+        return set()
     shared = rare_stems(a) & rare_stems(b)
-    if len(shared) >= 3 or (len(shared) >= 2 and any(len(s) >= 5 for s in shared)):
+    if not shared:
+        return set()
+    distinctive = {s for s in shared if s not in HARDWARE_STEMS and not _number_stem(s)}
+    if len(shared) >= 3 or (len(shared) >= 2 and any(len(s) >= 5 for s in distinctive)):
+        return shared
+    # Number + hardware (or two hardware words) with a 5+ character stem
+    # is only a match when both headlines name the same brand family.
+    if (len(shared) >= 2 and any(len(s) >= 5 for s in shared)
+            and title_brand_families(a) & title_brand_families(b)):
         return shared
     return set()
 
