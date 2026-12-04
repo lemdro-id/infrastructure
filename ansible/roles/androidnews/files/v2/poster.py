@@ -1416,6 +1416,56 @@ def counts_for_cap(p: dict) -> bool:
 # --------------------------------------------------------------------------
 
 
+# Event classes that say *what happened*, grouped so wording variants of one
+# event match ("announces" and "launches" are the same launch day). "leak" is
+# deliberately absent: it is how outlets frame any pre-launch rumour, so two
+# leaks about one phone (Privacy Display vs. prices) share it without being
+# the same story.
+FOLLOWUP_EVENT_FAMILIES = {
+    "price": "price",
+    "release": "launch",
+    "announce": "launch",
+    "kill": "kill",
+    "legal": "legal",
+    "security": "security",
+}
+
+
+def event_families(title: str) -> set[str]:
+    return {FOLLOWUP_EVENT_FAMILIES[e] for e in events(title) if e in FOLLOWUP_EVENT_FAMILIES}
+
+
+def cluster_event_families(cl: Cluster) -> set[str]:
+    """Event families carried by at least a third of the cluster's headlines
+    (and at least one), plus the chosen post title's. One stray "price" word
+    in a big cluster does not count; a price-leak cluster does."""
+    titles = [i.title for i in cl.items]
+    if not titles:
+        return set()
+    need = max(1, math.ceil(len(titles) / 3))
+    counts = Counter(f for t in titles for f in event_families(t))
+    fams = {f for f, n in counts.items() if n >= need}
+    if cl.post_title:
+        fams |= event_families(cl.post_title)
+    return fams
+
+
+def is_event_followup(cl_fams: set[str], record: dict) -> bool:
+    """True when the cluster reports a new event (price, launch, kill, legal,
+    security) that the earlier post did not, they share no event family, and
+    the earlier post was itself an event or a leak. A plain earlier headline
+    ("Introducing Gemini 4 Live") stays a duplicate of its "rolls out"
+    coverage. Only the similarity layer honours this: same URL, title
+    Jaccard and rare stems still dedupe a follow-up that repeats the old
+    story's own words."""
+    rec_title = record.get("title") or ""
+    rec_evs = events(rec_title) | set(record.get("evs") or [])
+    rec_fams = {FOLLOWUP_EVENT_FAMILIES[e] for e in rec_evs if e in FOLLOWUP_EVENT_FAMILIES}
+    if not rec_fams and "leak" not in rec_evs:
+        return False
+    return bool(cl_fams - rec_fams) and not (cl_fams & rec_fams)
+
+
 def dedupe_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, label: str) -> str | None:
     urls = cl.all_urls
     for r in records:
@@ -1429,7 +1479,10 @@ def dedupe_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, la
             shown = ", ".join(sorted(shared))
             return (f"same story ({label}: '{r['title'][:70]}' by {r['by']}, "
                     f"rare stems {shown})")
+    cl_fams = cluster_event_families(cl)
     for r in records:
+        if is_event_followup(cl_fams, r):
+            continue
         for it in cl.items:
             s, why = sim.score(it, r)
             if s >= thr:
@@ -1534,7 +1587,10 @@ def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float,
             shown = ", ".join(sorted(shared))
             return (f"already in !android (post {r.get('id')}): rare stems {shown}, "
                     f"'{r['title'][:70]}' by {r['by']}")
+    cl_fams = cluster_event_families(cl)
     for r in records:
+        if is_event_followup(cl_fams, r):
+            continue
         for it in cl.items:
             s, why = sim.score(it, r)
             if s >= thr:

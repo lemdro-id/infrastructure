@@ -1350,5 +1350,191 @@ class ChangeCPenaltyTests(PosterTestCase):
         self.assertFalse(any("topic_fatigue" in part for part in big.breakdown), big.breakdown)
 
 
+class S27EventFollowupTests(PosterTestCase):
+    """2026-12-04: the Galaxy S27 price / January-launch leak cluster (7 outlets,
+    score 11.5-12.5) was skipped as "already in !android (post 49390579): same
+    story sim 0.54 ... +event(leak)" against the Dec 3 S27 Privacy Display leak.
+    Same device, different event: a follow-up, not a duplicate."""
+
+    PRIVACY_POST_ID = 49390579
+    PRIVACY_POST = "Leak says Galaxy S27 Pro and Ultra will get different Privacy Displays"
+    PRIVACY_URL = "https://www.androidauthority.com/galaxy-s27-privacy-display-leak/"
+    # Live Dec 3 Privacy Display cluster (hours before self.now).
+    PRIVACY_ROWS = (
+        (29.0, "authority-media", PRIVACY_POST),
+        (28.6, "future", "The Samsung Galaxy S27 Ultra will feature an upgraded privacy display, leak claims"),
+        (27.2, "9to5", "Galaxy S27 Ultra reportedly gets upgraded Privacy Display, smaller Pro does not"),
+        (24.6, "valnet", "The Galaxy S27 Pro's Privacy Display may be worse than the S27 Ultra's"),
+        (20.6, "gsmarena", "Leakster: the Galaxy S27 Pro and S27 Ultra will have different versions of Privacy Display"),
+    )
+    # Live Dec 3-4 price / launch leak cluster, the miss.
+    PRICE_ROWS = (
+        (12.6, "gsmarena", "Samsung Galaxy S27 series prices for Europe leak"),
+        (10.8, "authority-media", "New Samsung leak suggests Galaxy S27 and more could launch in January"),
+        (10.2, "phonearena", "The latest prices tipped for Samsung's Galaxy S27 family are not THAT bad... all things considered"),
+        (9.3, "authority-media", "Galaxy S27 prices may have leaked, and the Pro looks dangerously close to Ultra territory"),
+        (6.0, "valnet", "Galaxy S27 Ultra gets price hike in leaked prices, while the Pro looks pointless"),
+        (5.7, "androidheadlines", "Samsung Could Return to a January Launch With Galaxy S27"),
+        (5.2, "phonearena", "New leaks suggest Galaxy S27 Ultra might lose an exclusive edge over the S27 Pro"),
+        (4.9, "androidheadlines", "Galaxy S27 Series Is Getting a Price Hike, If a New Leak Is Accurate"),
+        (3.6, "future", "Samsung Galaxy S27 price leak suggests another expensive year for Android phones"),
+        (3.0, "9to5", "Galaxy S27 prices allegedly leak with more expensive Ultra and a pricey Pro"),
+    )
+
+    def rows_to_items(self, rows) -> list[poster.Item]:
+        out = []
+        for hours, outlet, title in rows:
+            url = self.PRIVACY_URL if title == self.PRIVACY_POST else None
+            out.append(self.item(title, outlet, published=self.now - timedelta(hours=hours), url=url))
+        return out
+
+    def privacy_record(self) -> dict:
+        rec = self.record(self.PRIVACY_POST, by="AndroidNews", post_id=self.PRIVACY_POST_ID,
+                          url=self.PRIVACY_URL)
+        rec["evs"] = sorted(poster.events(self.PRIVACY_POST))
+        strong, weak = poster.entities(self.PRIVACY_POST)
+        rec["strong"], rec["weak"] = sorted(strong), sorted(weak)
+        return rec
+
+    def test_leak_is_not_an_event_family(self) -> None:
+        self.assertIn("leak", poster.events(self.PRIVACY_POST))
+        self.assertEqual(poster.event_families(self.PRIVACY_POST), set())
+        self.assertEqual(poster.event_families("Samsung Galaxy S27 series prices for Europe leak"), {"price"})
+        # announce and release are one launch family
+        self.assertEqual(poster.event_families("Samsung announces the Galaxy S27"), {"launch"})
+        self.assertEqual(poster.event_families("Galaxy S27 launches in the US"), {"launch"})
+
+    def test_s27_price_leak_is_not_already_in_android_against_privacy_display(self) -> None:
+        privacy = self.rows_to_items(self.PRIVACY_ROWS)
+        price = self.rows_to_items(self.PRICE_ROWS)
+        items = privacy + price
+        rec = self.privacy_record()
+        sim = poster.prepare(items, self.cfg)
+        # The similarity layer alone still says "same story" for some price
+        # items (the +event(leak) bonus); the follow-up rule must stop it.
+        best = max(sim.score(it, rec)[0] for it in price)
+        self.assertGreaterEqual(best, float(self.cfg["clustering"]["dedupe_threshold"]))
+
+        price_cl = poster.Cluster(items=price)
+        self.assertEqual(poster.cluster_event_families(price_cl), {"price"})
+        self.assertIsNone(poster.community_hit(price_cl, [rec], sim, 0.5, 0.8))
+        self.assertIsNone(poster.dedupe_hit(price_cl, [rec], sim, 0.5, "we posted"))
+        # Even a similarity that always matches does not dedupe a new event.
+        self.assertIsNone(poster.community_hit(price_cl, [rec], HighSim(), 0.5, 0.8))
+
+        posted = [dict(rec, url=self.PRIVACY_URL, cluster_urls=[self.PRIVACY_URL],
+                       posted_at=(self.now - timedelta(hours=28)).isoformat(),
+                       when=(self.now - timedelta(hours=28)).isoformat(),
+                       by="AndroidNews(v2)", source="v2")]
+        to_post, clusters = self.poll(items, posted=posted, lemmy=[rec])
+        price_titles = {t for _, _, t in self.PRICE_ROWS}
+        privacy_titles = {t for _, _, t in self.PRIVACY_ROWS}
+        for cl in clusters:
+            have = {it.title for it in cl.items}
+            self.assertFalse(have & price_titles and have & privacy_titles,
+                             f"price leak merged into the Privacy Display cluster: {sorted(have)}")
+        price_cls = [c for c in clusters if any(it.title in price_titles for it in c.items)]
+        self.assertTrue(price_cls, self.explain(clusters, to_post))
+        for cl in price_cls:
+            if cl.skip:
+                self.assertNotIn(str(self.PRIVACY_POST_ID), cl.skip, cl.skip)
+                self.assertNotIn("same story", cl.skip, cl.skip)
+        main = max(price_cls, key=lambda c: len(c.items))
+        self.assertGreaterEqual(len(main.outlets), 5, self.explain(clusters, to_post))
+        self.assertIn(main, to_post, self.explain(clusters, to_post))
+        # The old story itself is still skipped on its own link.
+        privacy_cls = [c for c in clusters if any(it.title == self.PRIVACY_POST for it in c.items)]
+        self.assertEqual(len(privacy_cls), 1)
+        self.assertIn("same link", privacy_cls[0].skip or "")
+
+    def test_same_price_leak_from_two_outlets_still_clusters_and_dedupes(self) -> None:
+        a = self.item("Samsung Galaxy S27 series prices for Europe leak", "gsmarena",
+                      published=self.now - timedelta(hours=6))
+        b = self.item("Galaxy S27 prices allegedly leak with more expensive Ultra and a pricey Pro", "9to5",
+                      published=self.now - timedelta(hours=5))
+        filler = [self.item(t, o, published=self.now - timedelta(hours=7)) for o, t in (
+            ("valnet", "Pixel 11 camera update starts rolling out"),
+            ("phonearena", "OnePlus 16 gets a bigger battery"),
+            ("future", "WhatsApp adds travel eSIMs"),
+        )]
+        sim = poster.prepare([a, b] + filler, self.cfg)
+        clusters = poster.cluster_items([a, b] + filler, sim, self.cfg["clustering"])
+        together = [c for c in clusters if a in c.items]
+        self.assertEqual(len(together), 1)
+        self.assertIn(b, together[0].items, [[i.title for i in c.items] for c in clusters])
+
+        # A later outlet on the same price leak, against our earlier price post.
+        later = poster.Cluster(items=[self.item(
+            "Galaxy S27 Ultra gets price hike in leaked prices, while the Pro looks pointless", "valnet",
+            published=self.now - timedelta(hours=1))])
+        rec = self.record(b.title, by="AndroidNews", post_id=49999001, url=b.norm_url)
+        rec["evs"] = sorted(poster.events(b.title))
+        sim = poster.prepare([a, b] + later.items + filler, self.cfg)
+        self.assertFalse(poster.is_event_followup(poster.cluster_event_families(later), rec))
+        hit = poster.community_hit(later, [rec], sim, 0.5, 0.8)
+        self.assertIsNotNone(hit)
+        self.assertIn("49999001", hit)
+        self.assertIsNotNone(poster.dedupe_hit(later, [rec], sim, 0.5, "we posted"))
+        # Same-URL still wins regardless of events.
+        again = poster.Cluster(items=[self.item("Samsung Galaxy S27 prices: everything we know", "9to5",
+                                                url=b.url)])
+        self.assertIn("same link", poster.community_hit(again, [rec], ZeroSim(), 0.5, 0.8))
+
+    def test_privacy_display_coverage_still_dedupes_against_the_privacy_post(self) -> None:
+        rec = self.privacy_record()
+        late = poster.Cluster(items=[self.item(
+            "Galaxy S27 Ultra reportedly gets upgraded Privacy Display, smaller Pro does not", "9to5",
+            url="https://9to5google.com/s27-privacy-display/")])
+        self.assertEqual(poster.cluster_event_families(late), set())
+        hit = poster.community_hit(late, [rec], HighSim(), 0.5, 0.8)
+        self.assertIsNotNone(hit)
+        self.assertIn(str(self.PRIVACY_POST_ID), hit)
+
+    def test_plain_announcement_post_still_dedupes_its_rollout_coverage(self) -> None:
+        # Live 2026-11: "Introducing Gemini 4 Live ..." has no event words; its
+        # "rolls out" coverage must stay a duplicate.
+        rec = self.record("Introducing Gemini 4 Live and Gemini 4 Live Translate", post_id=49999002)
+        cl = poster.Cluster(items=[
+            self.item("Google rolls out Gemini 4 Live, cutting voice response times", "9to5"),
+            self.item("Google says its new Gemini 4 voice model is faster", "valnet"),
+        ])
+        self.assertEqual(poster.cluster_event_families(cl), {"launch"})
+        self.assertFalse(poster.is_event_followup({"launch"}, rec))
+        self.assertIsNotNone(poster.community_hit(cl, [rec], HighSim(), 0.5, 0.8))
+
+    def test_pr66_overmerge_stays_fixed(self) -> None:
+        # S27 price leak and Privacy Display leak share Galaxy S27 + "leak":
+        # the lead-entity merge must not union them.
+        window = timedelta(hours=float(self.cfg["clustering"]["window_hours"]))
+        privacy = self.rows_to_items(self.PRIVACY_ROWS[-1:])
+        price = self.rows_to_items(self.PRICE_ROWS[:1])
+        for it in privacy + price:
+            self.assertIsNone(poster.title_lead_entity(it.title), it.title)
+        merged = poster.merge_lead_noun_clusters(
+            [poster.Cluster(items=privacy), poster.Cluster(items=price)], window)
+        self.assertEqual(len(merged), 2)
+        # #67 regressions: c090 S25 ban vs flagship fans stays split.
+        rows = [
+            ("valnet", "Samsung's Galaxy S25 and S25 Ultra could be banned in the US after a patent ruling"),
+            ("phonearena", "2027\u2019s flagship phone releases will give us Samsung and Apple fans choice paralysis"),
+            ("phonearena", "The Galaxy S25 Ultra could soon disappear from US store shelves"),
+            ("future", "Galaxy S25 Ultra could disappear from US shelves after Samsung loses patent battle"),
+        ]
+        items = [self.item(t, o, published=self.now - timedelta(hours=5 - i * 0.25))
+                 for i, (o, t) in enumerate(rows)]
+        sim = poster.prepare(items, self.cfg)
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        fans = [c for c in clusters if any("choice paralysis" in it.title for it in c.items)]
+        self.assertEqual(len(fans), 1)
+        self.assertEqual(len(fans[0].items), 1)
+        # #66's positive case still merges into one 4-outlet cluster.
+        chat = [self.item(t, o, published=self.now - timedelta(hours=4 - i * 0.25))
+                for i, (o, t) in enumerate(ClusteringAndScoringFollowupTests.CHATGPT_TITLES)]
+        sim = poster.prepare(chat, self.cfg)
+        clusters = poster.cluster_items(chat, sim, self.cfg["clustering"])
+        self.assertEqual(len(clusters), 1)
+        self.assertEqual(len({it.outlet for it in clusters[0].items}), 4)
+
+
 if __name__ == "__main__":
     unittest.main()
