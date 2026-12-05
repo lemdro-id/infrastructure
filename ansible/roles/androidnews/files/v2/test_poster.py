@@ -859,6 +859,71 @@ class ScheduleTests(PosterTestCase):
         waiting = [c for c in clusters if c.skip and "one ordinary post per poll" in c.skip]
         self.assertEqual(len(waiting), 1, self.explain(clusters, to_post))
 
+    def test_corroborated_ordinary_story_skips_dwell(self) -> None:
+        # Live 2026-12-04 c153, Android 18 Beta 1: 9to5Google at 12:00 PST,
+        # Android Authority at 12:43 PST, score 6, two outlets. A poll at
+        # 13:29 PST (89m old) held it for dwell (89m < 120m). Two independent
+        # outlets are already corroborated, so that poll should post.
+        self.assertEqual(self.cfg["schedule"]["ordinary_min_dwell_minutes"], 45)
+        now = datetime(2026, 12, 4, 13, 29, tzinfo=poster.PT)
+        first = datetime(2026, 12, 4, 12, 0, tzinfo=poster.PT)
+        second = datetime(2026, 12, 4, 12, 43, tzinfo=poster.PT)
+        self.assertEqual(int((now - first).total_seconds() // 60), 89)
+        self.assertEqual(int((second - first).total_seconds() // 60), 43)
+        items = [
+            self.item("Google releases Android 18 Beta 1", "9to5", published=first,
+                      url="https://9to5google.com/2026/12/04/android-18-beta-1/"),
+            self.item("Google releases Android 18 Beta 1 for Pixel phones", "authority-media",
+                      published=second,
+                      url="https://www.androidauthority.com/android-18-beta-1-123/"),
+        ]
+        to_post, clusters = self.poll(items, now=now)
+        self.assertEqual(len(clusters), 1, self.explain(clusters, to_post))
+        cl = clusters[0]
+        self.assertEqual(sorted(cl.outlets), ["9to5", "authority-media"])
+        self.assertEqual(cl.score, 6)
+        self.assertFalse(cl.big)
+        self.assertEqual(to_post, [cl], self.explain(clusters, to_post))
+        self.assertTrue(cl.decision.startswith("POST (ordinary"), cl.decision)
+        self.assertFalse(cl.skip and cl.skip.startswith("dwell"), cl.skip)
+
+        # The same corroborated story is postable even inside the 45m dwell.
+        # A config-only change (120 -> 45) would still hold this one.
+        young_now = self.now
+        young = [
+            self.item("Google releases Android 18 Beta 1", "9to5",
+                      published=young_now - timedelta(minutes=20),
+                      url="https://9to5google.com/android-18-beta-1-young/"),
+            self.item("Google releases Android 18 Beta 1 for Pixel phones", "authority-media",
+                      published=young_now - timedelta(minutes=5),
+                      url="https://www.androidauthority.com/android-18-beta-1-young/"),
+        ]
+        to_post, clusters = self.poll(young, now=young_now)
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertGreaterEqual(len(to_post[0].outlets), 2)
+        self.assertFalse(to_post[0].big)
+        self.assertFalse(to_post[0].skip and str(to_post[0].skip).startswith("dwell"))
+        self.assertTrue(to_post[0].decision.startswith("POST (ordinary"), to_post[0].decision)
+
+    def test_single_outlet_ordinary_story_still_waits_out_dwell(self) -> None:
+        # One outlet, 30m old: still under the 45m dwell, so it is held.
+        self.assertEqual(self.cfg["schedule"]["ordinary_min_dwell_minutes"], 45)
+        story = self.item(
+            "Samsung launches Android 17 support", "9to5",
+            published=self.now - timedelta(minutes=30),
+            url="https://9to5google.com/samsung-android-17-support/",
+        )
+        to_post, clusters = self.poll([story])
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertEqual(len(clusters), 1)
+        self.assertEqual(clusters[0].outlets, ["9to5"])
+        self.assertGreaterEqual(clusters[0].score, 3)
+        self.assertFalse(clusters[0].big)
+        self.assertEqual(
+            clusters[0].skip,
+            "dwell: waiting for corroboration (30m < 45m)",
+        )
+
 
 class LogTests(PosterTestCase):
     def test_print_poll_logs_multi_outlet_score_floor_drops(self) -> None:
