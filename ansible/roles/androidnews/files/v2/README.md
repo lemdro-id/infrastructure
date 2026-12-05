@@ -34,7 +34,7 @@ v1 posted its 5/day cap right after the 00:00 PT reset, oldest candidates first.
    - **New event on the same device is a follow-up.** The similarity check (0.5) is skipped for an earlier post when the cluster reports an event family the post did not (`price`, `launch` = release/announce, `kill`, `legal`, `security`; carried by at least a third of the cluster's headlines), they share none, and the earlier post was itself an event or a leak. `leak` is framing, not an event, so an S27 price/January-launch leak no longer dedupes against the earlier S27 Privacy Display leak (post 49390579, Dec 4). Same URL, title Jaccard, and rare stems still apply, and a plain earlier headline ("Introducing Gemini 4 Live") still dedupes its "rolls out" coverage. Clustering is unchanged.
 6. **Schedule:**
    - Big stories post on this poll, any time of day, up to the hard cap of 10.
-   - Ordinary stories wait 120 min to collect other outlets, then go to a queue that drains **one post at a time, best first**, with at least **90 min** between posts.
+   - A single-outlet ordinary story waits 45 min so another outlet can pick it up. An ordinary story with 2 or more independent outlets posts on this poll. Ordinary stories then go to a queue that drains **one post at a time, best first**, with at least **90 min** between posts.
    - A story with **2 or more independent outlets and score ≥ 4** also **skips that 90 min gap**, whether or not the rolling cap is already full.
    - No ordinary posts 00:00–06:00 PT. Quiet hours still block that bypass.
    - Rolling cap of **8 per 24 h** (not reset at midnight). The last **2** of those 8 slots are reserved for stories with score ≥ 4 or a privacy flag.

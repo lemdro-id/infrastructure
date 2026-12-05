@@ -33,7 +33,7 @@ v1 posted its 5/day cap right after the 00:00 PT reset, oldest candidates first.
    - The stem check runs against `state-v2.json` and against every !android post from the last 48 h, human or bot.
 6. **Schedule:**
    - Big stories post on this poll, any time of day, up to the hard cap of 10.
-   - Ordinary stories wait 120 min to collect other outlets, then go to a queue that drains **one post at a time, best first**, with at least **90 min** between posts.
+   - A single-outlet ordinary story waits 45 min so another outlet can pick it up. An ordinary story with 2 or more independent outlets posts on this poll. Ordinary stories then go to a queue that drains **one post at a time, best first**, with at least **90 min** between posts.
    - A story with **2 or more independent outlets and score ≥ 4** also **skips that 90 min gap**, whether or not the rolling cap is already full.
    - No ordinary posts 00:00–06:00 PT. Quiet hours still block that bypass.
    - Rolling cap of **8 per 24 h** (not reset at midnight). The last **2** of those 8 slots are reserved for stories with score ≥ 4 or a privacy flag.

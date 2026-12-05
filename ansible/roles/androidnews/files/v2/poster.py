@@ -8,9 +8,11 @@ What changed from v1:
     independent-outlet coverage (owners de-duplicated), official sources and
     keywords, minus penalties for deals, listicles, opinion, rumors, etc.
   * Big stories (3+ independent outlets) post on the next poll, 24/7.
-    Ordinary stories queue and drain at most one per `min_gap_minutes`,
-    best-first, outside quiet hours. A story that qualifies for the
-    rolling-cap bypass also skips that gap.
+    Ordinary stories with 2+ independent outlets post on this poll too.
+    A single-outlet ordinary story waits `ordinary_min_dwell_minutes`,
+    then queues and drains at most one per `min_gap_minutes`, best-first,
+    outside quiet hours. A story that qualifies for the rolling-cap
+    bypass also skips that gap.
   * Rolling 24h cap (not reset at midnight). The last reserved slots are
     high-priority only (score >= high_priority_min_score, or a privacy flag).
     Big stories, and ordinary stories with enough independent outlets and
@@ -1685,7 +1687,10 @@ def decide(
             if fresh > max_age_ord:
                 cl.skip = f"stale (newest item {fresh.total_seconds()/3600:.1f}h > {max_age_ord.total_seconds()/3600:g}h)"
                 continue
-            if age < dwell:
+            # 2+ independent outlets (owner-deduped, same count as scoring)
+            # are already corroborated, so they post on this poll. A single
+            # outlet still waits so another one can pick the story up.
+            if len(cl.outlets) < 2 and age < dwell:
                 cl.skip = f"dwell: waiting for corroboration ({int(age.total_seconds()//60)}m < {int(dwell.total_seconds()//60)}m)"
                 continue
             ord_c.append(cl)

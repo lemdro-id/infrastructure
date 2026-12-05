@@ -16,7 +16,7 @@ schedule:
   big_overflow: 2              # big stories, and cap-bypass stories, may push the 24h count to cap + this
   reserved_high_priority_slots: 2  # last N of the rolling cap: score >= high_priority_min_score, or a privacy flag
   min_gap_minutes: 90          # between any post and the next ORDINARY post
-  ordinary_min_dwell_minutes: 120  # let other outlets pick a story up before we choose its link/score
+  ordinary_min_dwell_minutes: 45   # single-outlet stories wait so another outlet can pick the story up; 2+ independent outlets skip this
   ordinary_max_age_hours: 12   # skip once the story's NEWEST article is older than this
   big_max_age_hours: 24
   quiet_hours_pt: [0, 6]       # America/Los_Angeles; only big stories post in here
