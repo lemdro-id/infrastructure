@@ -74,6 +74,12 @@ scoring:
   rumor_can_be_big: false      # v1 rule was "no rumors"; v2 lets a widely-covered rumor post ordinarily only
   rumor_single_source_extra: -2.0
   never_big: [deal, sponsored, listicle, howto]
+  # Ordinary (non-BIG) clusters whose only news outlet is one of these lose
+  # these points until a second independent outlet joins (Sleeper 2026-12-07).
+  # Feed id and outlet id are both `gsmarena`.
+  solo_outlet_penalty:
+    points: -1.0
+    outlets: [gsmarena]
   topic_fatigue_hours: 36      # ordinary stories sharing a product/version with a post in this window...
   topic_fatigue_points: -2.0   # ...lose this much per such post (max 2)
   hard_exclude: [deal, sponsored]   # never post, however widely covered (deal includes flash sale, price cuts, % off)
