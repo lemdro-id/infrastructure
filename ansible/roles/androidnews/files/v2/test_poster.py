@@ -1603,3 +1603,125 @@ class S27EventFollowupTests(PosterTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StaleSourceDedupeTests(PosterTestCase):
+    """2026-12-07: "The first beta of Android 18" (developer.android.com) posted
+    at 09:00 PT, repeating our 12-04 14:00 PT post about the same beta. The
+    cluster was two fresh articles (Android Headlines 07:25, Android Central
+    08:45) that cite the developer.android.com post. The link came from
+    OFFICIAL_INDEX (the android-developers feed, stale_hours 336), not from the
+    cluster's items, and our 12-04 post was 67 h old, outside the 48 h window."""
+
+    OFFICIAL_URL = "https://developer.android.com/blog/posts/the-first-beta-of-android-18"
+    OFFICIAL_TITLE = "The first beta of Android 18"
+    OLD_TITLE = "Google rolling out Android 18 Beta 1 for Pixel"
+    OLD_URL = "https://9to5google.com/2026/12/04/android-18-beta-1-pixel/"
+
+    def official_item(self, hours_old: float = 65.0) -> poster.Item:
+        src = {"id": "android-developers", "name": "Android Developers Blog", "outlet": "google",
+               "official": True, "role": "post", "priority": 3}
+        it = poster.make_item(src, self.OFFICIAL_TITLE, self.OFFICIAL_URL,
+                              self.now - timedelta(hours=hours_old))
+        self.clf.classify(it)
+        return it
+
+    def citing_item(self, title: str, outlet: str, hours_ago: float) -> poster.Item:
+        self._n += 1
+        src = {"id": f"{outlet}-{self._n}", "name": outlet, "outlet": outlet,
+               "official": False, "role": "post", "priority": 2}
+        body = f'<p>Details in <a href="{self.OFFICIAL_URL}">the developer blog</a>.</p>'
+        it = poster.make_item(src, title, f"https://example.com/{outlet}/{self._n}",
+                              self.now - timedelta(hours=hours_ago), body)
+        self.clf.classify(it)
+        return it
+
+    def fresh_items(self) -> list[poster.Item]:
+        return [
+            self.citing_item("Android 18 Release Date and Beta Timeline for Pixel Phones", "androidheadlines", 2.6),
+            self.citing_item("Android 18 beta lands early: who gets it and what it brings", "future", 1.3),
+        ]
+
+    def old_record(self, hours_ago: float, primary: list[str] | None = None) -> dict:
+        when = self.now - timedelta(hours=hours_ago)
+        return {
+            "title": self.OLD_TITLE,
+            "url": self.OLD_URL,
+            "norm_url": poster.normalize_url(self.OLD_URL),
+            # the post link and its cluster's articles, but not the official page
+            "cluster_urls": [poster.normalize_url(self.OLD_URL)],
+            "toks": poster.tokens(self.OLD_TITLE),
+            "strong": [], "weak": [], "evs": [],
+            "primary_links": [self.OFFICIAL_URL] if primary is None else primary,
+            "score": 6.0, "big": False, "outlets": ["9to5", "authority-media"],
+            "posted_at": when.isoformat(), "when": when.isoformat(),
+            "by": "AndroidNews(v2)", "source": "v2",
+        }
+
+    def skips(self, clusters) -> list[str]:
+        return [cl.skip or "" for cl in clusters]
+
+    def test_repro_posts_the_stale_official_link_without_a_record(self) -> None:
+        """Baseline: with no memory of the earlier post the official link posts."""
+        items = self.fresh_items() + [self.official_item()]
+        to_post, clusters = self.poll(items)
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].post_url, self.OFFICIAL_URL)
+
+    def test_record_older_than_the_window_that_cited_the_link_suppresses(self) -> None:
+        items = self.fresh_items() + [self.official_item()]
+        retained = [self.old_record(65)]
+        to_post, clusters = self.poll(items, posted=retained)
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertTrue(any(s.startswith("duplicate source") for s in self.skips(clusters)),
+                        self.explain(clusters, to_post))
+
+    def test_record_that_never_cited_the_link_does_not_suppress(self) -> None:
+        items = self.fresh_items() + [self.official_item()]
+        retained = [self.old_record(65, primary=[])]
+        to_post, clusters = self.poll(items, posted=retained)
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+
+    def test_old_record_in_cluster_urls_also_matches(self) -> None:
+        rec = self.old_record(65, primary=[])
+        rec["cluster_urls"].append(poster.normalize_url(self.OFFICIAL_URL))
+        to_post, clusters = self.poll(self.fresh_items() + [self.official_item()], posted=[rec])
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+
+    def test_the_link_check_is_url_only_beyond_the_window(self) -> None:
+        """Retention past 48 h must not turn on title/similarity dedupe: a fresh
+        story with the same words as a 4-day-old post still posts."""
+        old = self.old_record(96, primary=[])
+        old["title"] = "Android 18 Release Date and Beta Timeline for Pixel Phones"
+        old["toks"] = poster.tokens(old["title"])
+        to_post, clusters = self.poll(self.fresh_items() + [self.official_item()], posted=[old])
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+
+    def test_stale_source_hit_ignores_records_inside_the_window(self) -> None:
+        cl = poster.Cluster(items=[])
+        cl.post_url = self.OFFICIAL_URL
+        window = timedelta(hours=48)
+        inside = self.old_record(10)
+        outside = self.old_record(65)
+        self.assertIsNone(poster.stale_source_hit(cl, [inside], self.now, window))
+        self.assertIn("duplicate source", poster.stale_source_hit(cl, [outside], self.now, window) or "")
+        cl.post_url = "https://example.com/other"
+        self.assertIsNone(poster.stale_source_hit(cl, [outside], self.now, window))
+
+    def test_in_window_posts_still_drive_the_normal_dedupe(self) -> None:
+        """Unchanged: a record inside the window is checked by the existing
+        layers; the new check stays out of the way."""
+        rec = self.old_record(10)
+        to_post, clusters = self.poll(self.fresh_items() + [self.official_item()], posted=[rec])
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertFalse(any(s.startswith("duplicate source") for s in self.skips(clusters)))
+
+    def test_retention_config(self) -> None:
+        sched = self.cfg["schedule"]
+        self.assertGreaterEqual(float(sched["state_retain_hours"]), float(sched["dedupe_hours"]))
+        state = {"posted": [self.old_record(65), self.old_record(400)]}
+        poster.prune_state(state, self.now, float(sched["state_retain_hours"]))
+        self.assertEqual(len(state["posted"]), 1)
+        state = {"posted": [self.old_record(65), self.old_record(400)]}
+        poster.prune_state(state, self.now, float(sched["dedupe_hours"]))
+        self.assertEqual(state["posted"], [])

@@ -23,6 +23,7 @@ schedule:
   fill_after_hours: 0          # fill mode OFF (Cole 2026-11-20: quiet days stay quiet); was 4
   age_decay_per_hour: 0.15     # queue rank = score - decay*age_h (fresher wins near-ties)
   dedupe_hours: 48             # our posts + !android posts checked for URL/story duplicates
+  state_retain_hours: 336      # our own posts stay in state-v2.json this long (14 d, the longest official-feed stale_hours). Only the link check for a stale official/primary source reads past dedupe_hours; every other check still sees dedupe_hours
   v2_live_at: '2026-11-20T12:30:00Z'  # own posts found on !android before this are v1: dedupe only, not the cap
 
 clustering:
