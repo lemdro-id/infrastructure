@@ -1600,6 +1600,42 @@ def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float,
     return None
 
 
+def stale_source_hit(cl: Cluster, records: list[dict], now: datetime, window: timedelta) -> str | None:
+    """Skip when the link we are about to post is a source one of our own posts
+    already covered, but that post has left the dedupe window.
+
+    The normal checks only see the last `dedupe_hours`. A cluster can still be
+    published today yet point at an official page from days ago: the chosen
+    link comes from OFFICIAL_INDEX or a cited primary page (any age), not from
+    the cluster's own items. 2026-12-07: AndroidHeadlines + Android Central
+    articles about Android 18 Beta 1 cited the developer.android.com post, the
+    link was picked, and we reposted the story our 12-04 post (67 h earlier)
+    had already covered. The retained record knows that link in its
+    cluster_urls / norm_url / primary_links, so match the link against records
+    older than the window. URL equality only: no fuzzy matching past 48 h.
+    """
+    if not cl.post_url:
+        return None
+    key = normalize_url(cl.post_url)
+    if not key:
+        return None
+    cutoff = now - window
+    for r in records:
+        when = parse_dt(r.get("posted_at") or r.get("when") or "")
+        if not when or when >= cutoff:
+            continue  # inside the window: the normal checks already ran
+        seen = {normalize_url(u) for u in (r.get("cluster_urls") or [])}
+        seen |= {normalize_url(u) for u in (r.get("primary_links") or [])}
+        seen.add(normalize_url(r.get("norm_url") or ""))
+        seen.discard("")
+        if key in seen:
+            age_h = (now - when).total_seconds() / 3600
+            return (f"duplicate source (this link was covered {age_h:.0f}h ago, outside the "
+                    f"{window.total_seconds() / 3600:g}h window: '{(r.get('title') or '')[:70]}' "
+                    f"by {r.get('by')} {fmt(when)})")
+    return None
+
+
 def in_quiet_hours(now: datetime, cfg: dict) -> bool:
     q = cfg["schedule"]["quiet_hours_pt"]
     h = now.astimezone(PT).hour
@@ -1624,7 +1660,11 @@ def decide(
     clusters = cluster_items(visible, sim, clu)
     for cl in clusters:
         score_cluster(cl, cfg, now)
-    posted = state.get("posted", [])
+    # state keeps own posts longer than dedupe_hours (state_retain_hours), but
+    # every check except stale_source_hit only sees the dedupe window.
+    dedupe_window = timedelta(hours=float(sched["dedupe_hours"]))
+    retained = state.get("posted", [])
+    posted = [p for p in retained if parse_dt(p["posted_at"]) >= now - dedupe_window]
     posted24 = [p for p in posted if counts_for_cap(p) and parse_dt(p["posted_at"]) > now - timedelta(hours=24)]
     last_post = max((parse_dt(p["posted_at"]) for p in posted), default=None)
     cap = int(sched["rolling_cap_24h"])
@@ -1703,7 +1743,8 @@ def decide(
         if not cl.post_url:
             cl.skip = "no postable link (only corroborating sources)"
             continue
-        hit = community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr)
+        hit = stale_source_hit(cl, retained, now, dedupe_window) or \
+            community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr)
         if hit:
             cl.skip = hit
             continue
@@ -1776,7 +1817,8 @@ def decide(
         if not cl.post_url:
             cl.skip = "no postable link (only corroborating sources)"
             continue
-        hit = community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr)
+        hit = stale_source_hit(cl, retained, now, dedupe_window) or \
+            community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr)
         if hit:
             cl.skip = hit
             continue
@@ -1919,7 +1961,8 @@ def main(argv: list[str] | None = None) -> int:
     items, health = collect_items(cfg, now, Path(args.feed_cache) if args.feed_cache else None, args.offline)
     sim = prepare(items, cfg)
     state = load_state(state_path)
-    prune_state(state, now, float(cfg["schedule"]["dedupe_hours"]))
+    prune_state(state, now, max(float(cfg["schedule"]["dedupe_hours"]),
+                                float(cfg["schedule"].get("state_retain_hours") or 0)))
 
     community = cfg.get("community") or "android"
     lemmy = Lemmy(cfg["api_base"], args.lemmy_ua or cfg["user_agent"])
