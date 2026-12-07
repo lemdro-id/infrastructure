@@ -204,7 +204,7 @@ _GENERIC_HEADLINE_SURFACES = (
     "app", "apps", "update", "updates",
     "news", "device", "devices", "mobile",
     "feature", "features", "user", "users",
-    "version", "versions", "release", "releases", "official",
+    "version", "versions", "release", "releases", "rollout", "rollouts", "official",
     "global", "worldwide", "model", "models", "series",
     "ultra", "pro", "plus", "max", "mini", "fold", "flip",
     "lite", "fe", "xl", "note", "tab", "watch", "buds", "edge",
