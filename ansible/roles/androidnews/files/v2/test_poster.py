@@ -1846,3 +1846,86 @@ class RolloutIsGenericTests(PosterTestCase):
         a = "Samsung One UI 9.5 beta rollout expands to Galaxy S25"
         b = "One UI 9.5 beta rollout expands to more Galaxy S25 phones"
         self.assertTrue(poster.rare_stem_overlap(a, b))
+
+
+class GsmarenaSoloPenaltyTests(PosterTestCase):
+    """2026-12-07 Sleeper item (b): ordinary (non-BIG) clusters whose only
+    outlet is GSMArena get -1 until a second independent outlet joins.
+    Feed id and outlet id are both `gsmarena`. Bare could / debut +1 are
+    separate items and are not changed here."""
+
+    TITLE_ONE_KW = "Xiaomi 18 to debut on December 10, new color option revealed"
+    TITLE_TWO_KW = "Xiaomi 18 launches on December 10 and the stable rollout begins"
+    TITLE_PLAIN = "Honor Choice T20 launches with a bigger battery"
+
+    def test_config_names_the_gsmarena_outlet(self) -> None:
+        by_id = {s["id"]: s for s in self.cfg["sources"]}
+        self.assertEqual(by_id["gsmarena"]["outlet"], "gsmarena")
+        self.assertTrue(by_id["gsmarena"]["enabled"])
+        rule = self.cfg["scoring"]["solo_outlet_penalty"]
+        self.assertEqual(float(rule["points"]), -1.0)
+        self.assertEqual(rule["outlets"], ["gsmarena"])
+
+    def test_gsmarena_only_with_one_keyword_falls_below_the_floor(self) -> None:
+        # 1 outlet x2 + 1 keyword = 3.0, then -1 -> 2.0 < post_min_score.
+        cl = self.cluster([self.item(self.TITLE_ONE_KW, outlet="gsmarena")])
+        self.assertEqual(cl.outlets, ["gsmarena"])
+        self.assertFalse(cl.big)
+        self.assertEqual(cl.score, 2.0)
+        self.assertTrue(any(p.startswith("solo_gsmarena -1") for p in cl.breakdown), cl.breakdown)
+        to_post, clusters = self.poll(cl.items)
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertTrue(any((c.skip or "").startswith("score 2.0 < 3.0") for c in clusters),
+                        self.explain(clusters, to_post))
+
+    def test_gsmarena_only_with_two_keywords_still_posts(self) -> None:
+        # 1 outlet x2 + 2 keywords = 4.0, then -1 -> 3.0, at the floor.
+        cl = self.cluster([self.item(self.TITLE_TWO_KW, outlet="gsmarena")])
+        self.assertEqual(cl.score, 3.0)
+        self.assertFalse(cl.big)
+        to_post, clusters = self.poll(cl.items)
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+
+    def test_a_second_outlet_drops_the_penalty(self) -> None:
+        items = [
+            self.item(self.TITLE_ONE_KW, outlet="gsmarena"),
+            self.item("Xiaomi 18 will debut on December 10 in a new color", outlet="9to5"),
+        ]
+        cl = self.cluster(items)
+        self.assertEqual(sorted(cl.outlets), ["9to5", "gsmarena"])
+        self.assertEqual(cl.score, 5.0)  # 2 outlets x2 + 1 keyword
+        self.assertFalse(any("solo_gsmarena" in p for p in cl.breakdown), cl.breakdown)
+        to_post, clusters = self.poll(items)
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+
+    def test_other_single_outlets_are_not_penalized(self) -> None:
+        cl = self.cluster([self.item(self.TITLE_ONE_KW, outlet="9to5")])
+        self.assertEqual(cl.outlets, ["9to5"])
+        self.assertEqual(cl.score, 3.0)
+        self.assertFalse(any("solo_" in p for p in cl.breakdown), cl.breakdown)
+
+    def test_official_plus_gsmarena_is_still_gsmarena_only(self) -> None:
+        # official_counts_as_outlet is false, so official is not a second outlet.
+        official = self.item(self.TITLE_ONE_KW, outlet="google")
+        official.official = True
+        gs = self.item(self.TITLE_ONE_KW, outlet="gsmarena")
+        cl = self.cluster([official, gs])
+        self.assertEqual(cl.outlets, ["gsmarena"])
+        self.assertTrue(cl.official)
+        # 1 outlet x2 + official +2 + 1 keyword - 1 solo = 4.0
+        self.assertEqual(cl.score, 4.0)
+        self.assertTrue(any(p.startswith("solo_gsmarena -1") for p in cl.breakdown), cl.breakdown)
+
+    def test_big_clusters_are_exempt(self) -> None:
+        self.cfg["scoring"]["big_min_outlets"] = 1
+        # Force a BIG score without a second news outlet: official + 2 keywords
+        # would be 2+2+2=6, but official + gsmarena also gets the solo penalty
+        # if applied before the BIG check. The penalty must run after cl.big.
+        official = self.item("Xiaomi 18 launches and the stable rollout begins", outlet="google")
+        official.official = True
+        gs = self.item(self.TITLE_TWO_KW, outlet="gsmarena")
+        cl = self.cluster([official, gs])
+        self.assertEqual(cl.outlets, ["gsmarena"])
+        self.assertTrue(cl.big, cl.breakdown)
+        self.assertEqual(cl.score, 6.0)  # unpenalized
+        self.assertFalse(any("solo_gsmarena" in p for p in cl.breakdown), cl.breakdown)

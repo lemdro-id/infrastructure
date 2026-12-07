@@ -1113,7 +1113,7 @@ def merge_lead_noun_clusters(clusters: list[Cluster], window: timedelta, sim: An
 # --------------------------------------------------------------------------
 
 
-def score_cluster(cl: Cluster, cfg: dict, now: datetime) -> None:
+def score_cluster(cl: Cluster, cfg: dict, now: datetime, *, apply_solo: bool = True) -> None:
     sc = cfg["scoring"]
     pen_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
     outlets = sorted({i.outlet for i in cl.items if not i.official})
@@ -1193,7 +1193,7 @@ def score_cluster(cl: Cluster, cfg: dict, now: datetime) -> None:
         merge_ok = False
         for part in cl.parts:
             sub = Cluster(items=list(part))
-            score_cluster(sub, cfg, now)
+            score_cluster(sub, cfg, now, apply_solo=False)
             if len(sub.outlets) >= 2 or sub.score >= float(sc["big_score"]):
                 merge_ok = True
                 break
@@ -1204,6 +1204,28 @@ def score_cluster(cl: Cluster, cfg: dict, now: datetime) -> None:
         and not (rumor and not sc.get("rumor_can_be_big", False))
         and not any(k in flags for k in sc.get("never_big", []))
     )
+    if apply_solo:
+        apply_solo_outlet_penalty(cl, cfg)
+
+
+def apply_solo_outlet_penalty(cl: Cluster, cfg: dict) -> None:
+    """Ordinary (non-BIG) clusters whose only news outlet is in
+    scoring.solo_outlet_penalty.outlets lose those points. A second
+    independent outlet, or a BIG cluster, is exempt. Official sources are
+    not outlets (official_counts_as_outlet is false), so official + GSMArena
+    still counts as gsmarena-only. Applied after cl.big is set, and not
+    during the lead-merge recursion, so merge_ok still sees the unpenalized
+    part scores."""
+    if cl.big:
+        return
+    rule = (cfg.get("scoring") or {}).get("solo_outlet_penalty") or {}
+    pts = float(rule.get("points") or 0)
+    named = {str(o) for o in (rule.get("outlets") or [])}
+    if not pts or not named:
+        return
+    if len(cl.outlets) == 1 and cl.outlets[0] in named:
+        cl.score = round(cl.score + pts, 2)
+        cl.breakdown.append(f"solo_{cl.outlets[0]} {pts:+g}")
 
 
 def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str) -> None:
