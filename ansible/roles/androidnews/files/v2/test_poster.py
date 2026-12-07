@@ -1827,3 +1827,22 @@ class StaleSourceDedupeTests(PosterTestCase):
         state = {"posted": [self.old_record(65), self.old_record(400)]}
         poster.prune_state(state, self.now, float(sched["dedupe_hours"]))
         self.assertEqual(state["posted"], [])
+
+
+class RolloutIsGenericTests(PosterTestCase):
+    """2026-12-07 07:15Z: Android Authority's "GrapheneOS delays stable Android 17
+    QPR2 rollout over bootloop bug" (single outlet, score 7.0) was skipped as
+    "already in !android (post 49518527): rare stems 17, rollout" against our
+    ColorOS 17 December rollout schedule post. "rollout" is a news verb, not a
+    story word, like "release"."""
+
+    GRAPHENE = "GrapheneOS delays stable Android 17 QPR2 rollout over bootloop bug"
+    COLOROS = "Here's the ColorOS 17 December rollout schedule for Oppo, OnePlus, and Realme"
+
+    def test_shared_17_and_rollout_is_not_the_same_story(self) -> None:
+        self.assertEqual(poster.rare_stem_overlap(self.GRAPHENE, self.COLOROS), set())
+
+    def test_rollout_still_counts_with_a_real_story_word(self) -> None:
+        a = "Samsung One UI 9.5 beta rollout expands to Galaxy S25"
+        b = "One UI 9.5 beta rollout expands to more Galaxy S25 phones"
+        self.assertTrue(poster.rare_stem_overlap(a, b))
