@@ -1860,13 +1860,28 @@ def describe(cl: Cluster) -> str:
 DROP_LOG_LIMIT = 20
 
 
-def notable_drop(cl: Cluster) -> bool:
+def _dedupe_skip(skip: str) -> bool:
+    """True when the skip came from community_hit, dedupe_hit, or stale_source_hit."""
+    return (
+        skip.startswith("already in")
+        or skip.startswith("duplicate")
+        or skip.startswith("same story")
+    )
+
+
+def notable_drop(cl: Cluster, min_score: float = 3.0) -> bool:
     """A skipped cluster worth a compact line in poster.log.
 
     `considered:` already shows the queue, dwell, and big-story holds. This
     catches score-floor drops of a real cluster (2+ titles or 2+ outlets) and
     other filters on a multi-outlet story (not Android-related, hard exclude,
     stale, no link, dedupe), which otherwise never appear.
+
+    A single-outlet cluster dropped by a dedupe check (already in !android,
+    duplicate url / source, same story) is also logged when it scores at or
+    above post_min_score, so misses like the 2026-12-07 GrapheneOS QPR2
+    article (score 7.0, rare-stem hit against an unrelated ColorOS post)
+    show up. Below the floor, single-outlet drops stay unlogged.
     """
     skip = cl.skip or ""
     if cl.decision or not skip:
@@ -1874,15 +1889,15 @@ def notable_drop(cl: Cluster) -> bool:
     multi = len(cl.outlets) >= 2
     if skip.startswith("score ") and (multi or len(cl.items) >= 2):
         return True
-    return multi and (
+    if multi and (
         skip.startswith("not Android-related")
         or skip.startswith("excluded")
         or skip.startswith("stale")
         or skip.startswith("no postable")
-        or skip.startswith("duplicate")
-        or skip.startswith("already in")
-        or skip.startswith("same story")
-    )
+        or _dedupe_skip(skip)
+    ):
+        return True
+    return (not multi) and _dedupe_skip(skip) and cl.score >= min_score
 
 
 def describe_drop(cl: Cluster) -> str:
@@ -1893,7 +1908,7 @@ def describe_drop(cl: Cluster) -> str:
 
 
 def print_poll(now: datetime, health: list[dict], clusters: list[Cluster], to_post: list[Cluster],
-               state: dict, dry: bool, verbose: bool) -> None:
+               state: dict, dry: bool, verbose: bool, min_score: float = 3.0) -> None:
     print(f"AndroidNews v2 — {'DRY RUN' if dry else 'POST'}  now={fmt2(now)}")
     bad = [h for h in health if h["status"] != "ok"]
     print(f"feeds: {len(health)} ({len(health) - len(bad)} ok)" + "".join(f"\n  ! {h['id']}: {h['status']}" for h in bad))
@@ -1909,7 +1924,7 @@ def print_poll(now: datetime, health: list[dict], clusters: list[Cluster], to_po
         print("considered:")
         for cl in sorted(shown, key=lambda c: -c.score)[: (999 if verbose else 15)]:
             print(describe(cl))
-    drops = [c for c in clusters if c not in to_post and c not in shown and notable_drop(c)]
+    drops = [c for c in clusters if c not in to_post and c not in shown and notable_drop(c, min_score)]
     if drops:
         print("dropped:")
         for cl in sorted(drops, key=lambda c: -c.score)[:DROP_LOG_LIMIT]:
@@ -1984,7 +1999,8 @@ def main(argv: list[str] | None = None) -> int:
             src = "v2" if parse_dt(r["when"]) >= v2_live else "v1"
             state.setdefault("posted", []).append(dict(r, posted_at=r["when"], cluster_urls=[r["norm_url"]], source=src))
     to_post, clusters = decide(items, cfg, state, recs, now, sim, resolve_primary=not args.no_resolve_primary)
-    print_poll(now, health, clusters, to_post, state, dry, args.verbose)
+    print_poll(now, health, clusters, to_post, state, dry, args.verbose,
+               min_score=float(cfg["scoring"]["post_min_score"]))
     if dry or not to_post:
         return 0
 

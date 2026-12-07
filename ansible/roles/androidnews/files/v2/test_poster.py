@@ -966,6 +966,108 @@ class LogTests(PosterTestCase):
         self.assertNotIn("c099", text)
         self.assertNotIn("tiny side note", text)
 
+    def _drop_text(self, clusters: list[poster.Cluster], min_score: float | None = None) -> str:
+        buf = io.StringIO()
+        ms = float(self.cfg["scoring"]["post_min_score"] if min_score is None else min_score)
+        with redirect_stdout(buf):
+            poster.print_poll(self.now, [], clusters, [], {"posted": []}, True, False, min_score=ms)
+        return buf.getvalue()
+
+    def test_print_poll_logs_single_outlet_dedupe_at_or_above_floor(self) -> None:
+        # 2026-12-07: AA GrapheneOS QPR2 (score 7.0, one outlet) was dropped as
+        # already in !android against the ColorOS 17 rollout post (49518527)
+        # and left no trace in poster.log.
+        dropped = poster.Cluster(items=[self.item(
+            "GrapheneOS delays stable Android 17 QPR2 rollout over bootloop bug",
+            "authority-media",
+            url="https://www.androidauthority.com/grapheneos-delays-android-17-qpr2-rollout-bootloop-bug/",
+        )])
+        dropped.cid = "c081"
+        dropped.score = 7.0
+        dropped.outlets = ["authority-media"]
+        dropped.skip = (
+            "already in !android (post 49518527): rare stems 17, rollout, "
+            "'Here's the ColorOS 17 December rollout schedule for Oppo, OnePlus, and' "
+            "by AndroidNews"
+        )
+        dropped.breakdown = ["1 outlet(s) x2.0"]
+        at_floor = poster.Cluster(items=[self.item(
+            "Some other Android 17 story at the score floor", "droidlife",
+        )])
+        at_floor.cid = "c081b"
+        at_floor.score = 3.0
+        at_floor.outlets = ["droidlife"]
+        at_floor.skip = "duplicate url (we posted: 'Some other Android 17 story at the score floor' by AndroidNews 12-07 09:00 PT)"
+        at_floor.breakdown = ["1 outlet(s) x2.0"]
+        text = self._drop_text([dropped, at_floor])
+        self.assertIn("dropped:", text)
+        self.assertIn("[c081] score 7 outlets=authority-media  already in !android (post 49518527)", text)
+        self.assertIn("GrapheneOS delays stable Android 17 QPR2 rollout over bootloop bug", text)
+        self.assertIn("c081b", text)
+        self.assertIn("duplicate url", text)
+
+    def test_print_poll_skips_single_outlet_dedupe_below_floor(self) -> None:
+        low = poster.Cluster(items=[self.item(
+            "Pixel 11 gains the missing security feature that held back GrapheneOS support",
+            "9to5",
+        )])
+        low.cid = "c082"
+        low.score = 2.0
+        low.outlets = ["9to5"]
+        low.skip = (
+            "already in !android (post 49395443): same link, "
+            "'Pixel 11 gains the missing security feature that held back GrapheneOS ' "
+            "by AndroidNews"
+        )
+        low.breakdown = ["1 outlet(s) x2.0"]
+        text = self._drop_text([low])
+        self.assertNotIn("dropped:", text)
+        self.assertNotIn("c082", text)
+
+    def test_print_poll_logs_single_outlet_same_story_and_duplicate_source(self) -> None:
+        same = poster.Cluster(items=[self.item("Galaxy S27 Ultra leak shows a new camera", "phonearena")])
+        same.cid = "c083"
+        same.score = 5.0
+        same.outlets = ["phonearena"]
+        same.skip = (
+            "same story (we posted: 'Galaxy S27 Ultra leak shows a new camera' "
+            "by AndroidNews, rare stems s27, ultra, leak, camera)"
+        )
+        same.breakdown = ["1 outlet(s) x2.0"]
+        source = poster.Cluster(items=[self.item("The first beta of Android 18", "9to5")])
+        source.cid = "c084"
+        source.score = 5.0
+        source.outlets = ["9to5"]
+        source.skip = (
+            "duplicate source (this link was covered 67h ago, outside the 48h window: "
+            "'Google rolling out Android 18 Beta 1 for Pixel' by AndroidNews 12-04 14:00 PT)"
+        )
+        source.breakdown = ["1 outlet(s) x2.0"]
+        text = self._drop_text([same, source])
+        self.assertIn("c083", text)
+        self.assertIn("same story", text)
+        self.assertIn("c084", text)
+        self.assertIn("duplicate source", text)
+
+    def test_print_poll_does_not_log_single_outlet_non_dedupe_skips(self) -> None:
+        # High-scoring single-outlet exclude/stale still stay out of dropped:.
+        excluded = poster.Cluster(items=[self.item("Pixel flash sale cuts the price", "9to5")])
+        excluded.cid = "c086"
+        excluded.score = 4.0
+        excluded.outlets = ["9to5"]
+        excluded.skip = "excluded (deal)"
+        excluded.breakdown = ["1 outlet(s) x2.0"]
+        stale = poster.Cluster(items=[self.item("Old news about Android 16", "9to5")])
+        stale.cid = "c087"
+        stale.score = 5.0
+        stale.outlets = ["9to5"]
+        stale.skip = "stale (20h > 18h ordinary max age)"
+        stale.breakdown = ["1 outlet(s) x2.0"]
+        text = self._drop_text([excluded, stale])
+        self.assertNotIn("dropped:", text)
+        self.assertNotIn("c086", text)
+        self.assertNotIn("c087", text)
+
 
 class ClusteringAndScoringFollowupTests(PosterTestCase):
     """Nov 28 follow-up: ChatGPT-for-Android split, ai_feature misfire."""
