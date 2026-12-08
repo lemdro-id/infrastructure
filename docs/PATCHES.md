@@ -1,6 +1,6 @@
 # lemdro.id local patches
 
-Deviations from stock Lemmy 0.19.21, Photon v2.4.3, and the roles in this repository, as they run on the backend server (lemdroid-ovh).
+Deviations from stock Lemmy 0.19.22, Photon v2.4.3, and the roles in this repository, as they run on the backend server (lemdroid-ovh).
 
 Last updated 20 November 2026, 16:00 CET (Europe/Berlin). The server clock is UTC.
 
@@ -21,7 +21,7 @@ Before any Lemmy upgrade, read sections 1 and 2 and remove or refresh those hook
   - community: original `93ae0ba6935c865ab791417ba06fdbd7` → patched `a60f33a66c248ded16263a07bb6a6016`
   - site: original `313d8fa49e71e75cc096708aa8f16ce6` → patched `fa67565ed015aafda650835f706a7387`
 - **Reapply hook:** `/etc/cron.d/lemdroid-now-fix` (every 5 minutes, user `postgres`, flock) runs `/usr/local/lib/lemdroid/reapply-now-fix.sh`, logging to `/var/log/lemdroid-now-fix.log` (logrotate: `/etc/logrotate.d/lemdroid-now-fix`). If the body is already patched, it does nothing. If it matches the original checksum, it reapplies. Anything else writes a `!!!ALERT!!!` line to the log and syslog (tag `lemdroid-now-fix`), exits 2, and does not apply. `reapply-now-fix.sh status` is read-only.
-- **When Lemmy reverts it:** Lemmy 0.19.21 re-creates schema `r` only when there are pending migrations (an upgrade), not on a plain restart. A container restart on 20 November 2026 at 15:45 CET kept the patch. A simulated revert at 15:46 CET was re-fixed by the cron at 15:50 CET.
+- **When Lemmy reverts it:** Lemmy 0.19.21 and 0.19.22 re-create schema `r` only when there are pending migrations (an upgrade that ships one), not on a plain restart. 0.19.22 ships no migrations and `replaceable_schema/utils.sql` is byte-identical to 0.19.21, so this patch is unaffected by the 0.19.22 upgrade. A container restart on 20 November 2026 at 15:45 CET kept the patch. A simulated revert at 15:46 CET was re-fixed by the cron at 15:50 CET.
 - **Undo:**
 
       sudo rm /etc/cron.d/lemdroid-now-fix /etc/logrotate.d/lemdroid-now-fix

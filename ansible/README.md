@@ -19,7 +19,7 @@ comment-only ones listed under [Known check-mode differences](#known-check-mode-
 | `docker` | Docker CE repo + packages (default daemon config) |
 | `photon` | `/srv/photon` static Photon build (from `scripts/build-photon.sh`) |
 | `pictrs` | `/root/pictrs` with `../pictrs/docker-compose.yml` and a templated `pictrs.env` |
-| `lemmy` | `/root/lemmy` compose (Lemmy 0.19.21, host net, 127.0.0.1:8080) and templated `config.hjson` |
+| `lemmy` | `/root/lemmy` compose (Lemmy 0.19.22, host net, 127.0.0.1:8080) and templated `config.hjson` |
 | `frontends` | `/root/frontends` with `../box/frontends/{docker-compose.yml,nginx.conf}` (nginx, lemmy-ui, mlmym) |
 | `cloudflared` | Cloudflare apt repo, `cloudflared`, token file, `../box/frontends/cloudflared-lemdroid.service` |
 | `androidnews` | user `androidnews` (uid 999 / gid 992), `/opt/android-news-bot` v1 (rollback) + `/opt/android-news-bot/v2` + password, cron every 15 min (v2) |

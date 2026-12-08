@@ -6,7 +6,7 @@ x-logging: &default-logging
 
 services:
   lemmy:
-    image: dessalines/lemmy:0.19.21
+    image: dessalines/lemmy:0.19.22
     hostname: lemmy
     restart: always
     logging: *default-logging

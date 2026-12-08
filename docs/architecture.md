@@ -20,7 +20,7 @@ User / fediverse ──► Cloudflare (zone lemdro.id, Free plan)
                      │    │   browser GET/HEAD /inbox and everything else ──► Photon (/srv/photon, 127.0.0.1:8089)
                      │    ├─ l.lemdro.id   ──► lemmy-ui 127.0.0.1:1234 (/api → Lemmy)
                      │    └─ old.lemdro.id ──► mlmym 127.0.0.1:8081
-                     ├─ Lemmy 0.19.21 (Docker Compose, host network, 127.0.0.1:8080)
+                     ├─ Lemmy 0.19.22 (Docker Compose, host network, 127.0.0.1:8080)
                      ├─ pict-rs 0.5 (Docker Compose, 127.0.0.1:8180) ──► Backblaze B2
                      └─ PostgreSQL 16 (native; lemmy + pictrs DBs)
 ```
@@ -44,7 +44,7 @@ User / fediverse ──► Cloudflare (zone lemdro.id, Free plan)
 
 ## Backend server (not yet fully managed in this repo)
 - Debian 13, 16 threads, 31 GB RAM. Frontends compose project: `box/frontends/` (nginx, lemmy-ui, mlmym; images pinned by digest).
-- **Lemmy 0.19.21** via Docker Compose (host networking), bound to `127.0.0.1:8080` only. Its `config.hjson` (secrets) isn't stored here.
+- **Lemmy 0.19.22** via Docker Compose (host networking), bound to `127.0.0.1:8080` only. Its `config.hjson` (secrets) isn't stored here.
 - **pict-rs 0.5** via Docker Compose (`pictrs/`), `127.0.0.1:8180`; Lemmy proxies `/pictrs` to it. Metadata in the `pictrs` database, media in Backblaze B2.
 - **PostgreSQL 16** (native), local only.
 - Federation: inbound comes through the tunnel at `/inbox`; outbound leaves from the server directly.
