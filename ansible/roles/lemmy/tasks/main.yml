@@ -1,4 +1,4 @@
-# Lemmy 0.19.21 (host network, 127.0.0.1:8080). Config secrets come from the vault.
+# Lemmy 0.19.22 (host network, 127.0.0.1:8080). Config secrets come from the vault.
 # NEVER start Lemmy before the lemmy database is restored, and never while another copy of this instance
 # runs anywhere (double federation). Both conditions are enforced below.
 
