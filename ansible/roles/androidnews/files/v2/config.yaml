@@ -149,7 +149,9 @@ scoring:
         - '\b(could start|may finally|is working on)\b'
         # "Could Be Hiding" (design teasers) and "may/could/might debut".
         - '\bcould be hiding\b'
-        - '\b(?:could|may|might) debut\b'
+        # Up to two plain words may sit between ("could also debut"); the same
+        # pattern as poster.HEDGED_DEBUT_PATTERN, which also stops it earning the debut +1.
+        - '\b(?:could|may|might)(?:\s+(?!(?:will|to|be|not|have|has)\b)[a-z-]+){0,2}\s+debuts?\b'
         # "could face a delay", but not legal "could face a ban/lawsuit/patent ruling".
         - '\bcould face\b(?!.*\b(?:bans?|lawsuits?|fines?|courts?|patents?|antitrust|rulings?|legal)\b)'
         # "expected to" still hedges. may/might/could were removed from this
@@ -200,6 +202,15 @@ filters:
     - '\b(foldable|feature drop|pixel drop|magic cue)\b'
     - '\b(smartphone|phone model|android phone)\b'
     - '\b(huawei|zte|nubia|redmi|iqoo|tecno|infinix|meizu|hmd|cmf phone|red ?magic|rog phone|aquos)\b'
+    # Nothing, CMF and Essential (2026-12-09). "Nothing" and "Essential" are
+    # ordinary English words, so they count only as the capitalised brand next to a
+    # product or company verb ("Nothing Ear (note)", "Nothing announces ...",
+    # "Essential Space"), or in a URL slug. CMF is not a word, so it counts bare.
+    - '\bcmf\b'
+    - '\bnothing[ -](phone|ear|headphones?|os|cmf|essential)\b'
+    - '\b(?-i:Nothing)(?:[''’]s)?\s+(?:announc|launch|unveil|reveal|releas|confirm|tease|debut|is (?:working|launching|bringing|rolling|preparing|planning|set)|just|new|next|latest|CEO|Carl)\w*'
+    - '\b(?-i:Essential)(?:[''’]s)?\s+(?:Space|Pocket|Phone|PH-1|AI|app|pin|device|announc|launch|unveil|reveal|releas|confirm|tease|debut|pair)\w*'
+    - '\bnothing and essential\b'
     - '\b(google[ -]tv|pixel[ -](tablet|buds)|fitbit)\b'
   # Google's own consumer apps/services: relevant unless an exclude below also
   # matches (keeps out Search ads/business, Chrome desktop, Windows/iOS-only).

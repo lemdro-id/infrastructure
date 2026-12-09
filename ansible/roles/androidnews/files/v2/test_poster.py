@@ -817,18 +817,28 @@ class ScheduleTests(PosterTestCase):
         self.assertIn(f"hard cap {self.hard}/24h", clusters[0].skip)
 
     def test_cap_bypass_also_skips_min_gap(self) -> None:
-        # 2+ outlets and score >= 4 posts inside the 90 min gap, including
-        # when a higher-ranked one-outlet story is still waiting on that gap.
+        # 2+ outlets and score >= 4 skips the 90 min gap. A bypass never posts
+        # past a higher-ranked queued story (2026-12-09), so when a
+        # higher-ranked one-outlet story is waiting on that gap it takes the
+        # gap bypass slot and the pair stays queued behind it.
         waiting = self.high_score(3)
         pair = self.two_outlet("Motorola details a new battery", ("gsmarena", "phonearena"), hours=10)
         to_post, clusters = self.poll([waiting] + pair, self.v2_posts(1, hours_ago=0.5))
         self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(len(to_post[0].outlets), 1)
+        self.assertIn("min gap bypass", to_post[0].decision)
+        self.assertIn("bypass slot over", to_post[0].decision)
+        held = [c for c in clusters if c.skip and c.skip.startswith("queued")]
+        self.assertEqual(len(held), 1, self.explain(clusters, to_post))
+        self.assertGreaterEqual(len(held[0].outlets), 2)
+        self.assertIn("bypass slot went to higher-ranked", held[0].skip)
+
+        # With nothing ranked above it, the pair itself still skips the gap.
+        to_post, clusters = self.poll(pair, self.v2_posts(1, hours_ago=0.5))
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
         self.assertGreaterEqual(len(to_post[0].outlets), 2)
         self.assertGreaterEqual(to_post[0].score, 4)
         self.assertIn("min gap bypass", to_post[0].decision)
-        held = [c for c in clusters if c.skip and c.skip.startswith("queued") and "min gap" in c.skip]
-        self.assertEqual(len(held), 1, self.explain(clusters, to_post))
-        self.assertLess(len(held[0].outlets), 2)
 
         # The same bypass still stops at the hard cap.
         blocked, clusters = self.poll(pair, self.v2_posts(self.hard, hours_ago=0.5))
@@ -1929,3 +1939,313 @@ class GsmarenaSoloPenaltyTests(PosterTestCase):
         self.assertTrue(cl.big, cl.breakdown)
         self.assertEqual(cl.score, 6.0)  # unpenalized
         self.assertFalse(any("solo_gsmarena" in p for p in cl.breakdown), cl.breakdown)
+
+
+# --------------------------------------------------------------------------
+# Sleeper 12-09 audit fixes: real titles from the 2026-12-09 poster.log.
+# --------------------------------------------------------------------------
+
+GRAPHENE = "GrapheneOS Messaging app gets better defense against phishing links, plus some Pixel Tablet love"
+S26_DEFENCE = ("Samsung built its coolest Galaxy S26 variant, but you can't buy it",
+               "Samsung Just Announced a Galaxy S26 Variant Built for Soldiers")
+MOTO_LENOVO = ("Motorola\u2019s Pantone partnership is expanding to Lenovo laptops, tablets, and desktop PCs",
+               "Motorola's Pantone Partnership Is Expanding to Lenovo Laptops, Tablets and PCs")
+ONE_UI_9_LIST = "Samsung\u2019s new One UI 9 update list leaves out the Galaxy S23 FE, but there\u2019s still hope"
+WHATSAPP_SCAM = ("WhatsApp Gets Privacy-Friendly Scam Warnings That Run Locally on Your Phone\u2014Here Is How to",
+                 "WhatsApp introduces a new feature to warn users about scams")
+S27_COULD_DEBUT = "Galaxy S27 series could debut with two exciting iPhone-inspired upgrades, and here's your first look"
+S27_DYNAMIC_ISLAND = "Samsung Is Adding Its Own Dynamic Island to Galaxy S27 \u2014 Here's a First Look"
+S27_MAY_DEBUT = "Samsung\u2019s Own Take on Apple\u2019s Dynamic Island May Debut on the Galaxy S27 Series"
+NANO_BANANA_POST = ("Google launches Nano Banana 3 with precise image editing, "
+                    "transparent backgrounds, and 8K")
+NOTEBOOK_COMICS = "Gemini Notebook can now turn your notes into comics with Nano Banana 3"
+NOTEBOOK_TRICK = "Gemini Notebook\u2019s latest trick turns your notes into a comic book"
+NOTEBOOK_REDESIGN = "Gemini Notebook for Android gets Neural Expressive redesign & 'Comics' generation"
+NANO_BANANA_STYLE = "Google\u2019s Nano Banana 3 AI image generator can match your custom style"
+NANO_BANANA_RELEASE = "Google Releases Nano Banana 3"
+NOTHING_EAR_9TO5 = ("Nothing Ear (note) and Essential pair high-quality earbuds with an AI pin-like "
+                    "device, starts at $199")
+NOTHING_EAR_AA = "Nothing announces its Ear note AI note-taking earbuds for $199"
+
+
+def poster_rank(cl: poster.Cluster, cfg: dict, now: datetime) -> float:
+    hours = (now - cl.first_published).total_seconds() / 3600
+    return cl.score - float(cfg["schedule"]["age_decay_per_hour"]) * hours
+
+
+class BypassQueueTests(PosterTestCase):
+    """Fix 1 (Sleeper 2026-12-09): a cap or gap bypass must never post past a
+    higher-ranked queued story. GrapheneOS Messaging (score 6, privacy, one
+    outlet, rank ~5.2) sat queued while Galaxy S26 Defence (4.84) and then
+    Moto/Lenovo (3.19) took the bypass."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        sched = self.cfg["schedule"]
+        self.cap = int(sched["rolling_cap_24h"])
+        self.hard = self.cap + int(sched["big_overflow"])
+        self.assertEqual((self.cap, self.hard), (8, 10))
+
+    two_outlet = ScheduleTests.two_outlet
+
+    def graphene(self, hours: float = 9) -> poster.Item:
+        return self.item(GRAPHENE, "authority-media", published=self.now - timedelta(hours=hours))
+
+    def test_cap_bypass_slot_goes_to_the_higher_ranked_queued_story(self) -> None:
+        graphene = self.graphene()
+        s26 = self.two_outlet(S26_DEFENCE[0], ("androidheadlines", "valnet"), hours=6)
+        s26[1].title = S26_DEFENCE[1]
+        posted = self.v2_posts(self.cap)  # rolling cap full
+        to_post, clusters = self.poll([graphene] + s26, posted)
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertEqual(to_post[0].items[0].title, GRAPHENE, why)
+        self.assertIn("privacy", to_post[0].flags)
+        self.assertIn("cap bypass", to_post[0].decision)
+        self.assertIn("bypass slot over", to_post[0].decision)
+        held = [c for c in clusters if c.items[0].title == S26_DEFENCE[0]]
+        self.assertEqual(len(held), 1, why)
+        self.assertIn("bypass slot went to higher-ranked", held[0].skip)
+
+    def test_gap_bypass_slot_goes_to_the_higher_ranked_queued_story(self) -> None:
+        # Second poll of the morning: S26 Defence is posted, GrapheneOS queued,
+        # the rolling cap still full (9 of 10) and the gap closed. Moto/Lenovo
+        # must not take the cap-and-gap bypass past GrapheneOS.
+        graphene = self.graphene()
+        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=8)
+        moto[1].title = MOTO_LENOVO[1]
+        posted = self.v2_posts(self.cap + 1, hours_ago=0.5)
+        to_post, clusters = self.poll([graphene] + moto, posted)
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertEqual(to_post[0].items[0].title, GRAPHENE, why)
+        self.assertIn("min gap bypass", to_post[0].decision)
+        self.assertIn("cap bypass", to_post[0].decision)
+        held = [c for c in clusters if c.items[0].title == MOTO_LENOVO[0]]
+        self.assertIn("bypass slot went to higher-ranked", held[0].skip, why)
+
+    def test_the_bypass_story_still_posts_when_it_is_the_top_of_the_queue(self) -> None:
+        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=4)
+        one_ui = self.item(ONE_UI_9_LIST, "authority-media", published=self.now - timedelta(hours=1))
+        to_post, clusters = self.poll(moto + [one_ui], self.v2_posts(self.cap))
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertEqual(to_post[0].items[0].title, MOTO_LENOVO[0], why)
+        self.assertIn("cap bypass", to_post[0].decision)
+        self.assertNotIn("bypass slot over", to_post[0].decision)
+
+    def test_a_higher_ranked_story_that_cannot_use_the_overflow_does_not_block_it(self) -> None:
+        # One UI 9 list: one outlet, score 3, so it may not use a bypass slot
+        # once the rolling cap is full (cap allocation is unchanged). It ranks
+        # above the older pair here, and the pair still takes the overflow.
+        one_ui = self.item(ONE_UI_9_LIST, "authority-media", published=self.now - timedelta(hours=1))
+        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=9)
+        to_post, clusters = self.poll([one_ui] + moto, self.v2_posts(self.cap))
+        why = self.explain(clusters, to_post)
+        held = [c for c in clusters if c.items[0].title == ONE_UI_9_LIST][0]
+        pair = [c for c in clusters if c.items[0].title == MOTO_LENOVO[0]][0]
+        self.assertGreater(poster_rank(held, self.cfg, self.now), poster_rank(pair, self.cfg, self.now), why)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertIs(to_post[0], pair, why)
+        self.assertIn("cap bypass", pair.decision)
+        self.assertNotIn("bypass slot over", pair.decision)
+        self.assertIn("rolling cap", held.skip)
+
+    def test_a_held_story_that_is_a_duplicate_does_not_take_the_slot(self) -> None:
+        graphene = self.graphene()
+        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=7)
+        human = self.record(GRAPHENE, by="Mustachius_Grumpius", post_id=1,
+                            url="https://lemdro.example/post/graphene")
+        to_post, clusters = self.poll([graphene] + moto, self.v2_posts(self.cap), lemmy=[human])
+        why = self.explain(clusters, to_post)
+        self.assertEqual([c.items[0].title for c in to_post], [MOTO_LENOVO[0]], why)
+
+    def test_quiet_hours_and_hard_cap_still_stop_the_slot(self) -> None:
+        graphene = self.graphene(hours=9)
+        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=7)
+        to_post, clusters = self.poll([graphene] + moto, self.v2_posts(self.hard))
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        quiet_items = [self.graphene(hours=1)] + self.two_outlet(
+            MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=2)
+        to_post, clusters = self.poll(quiet_items, self.v2_posts(self.cap, now=self.quiet),
+                                      now=self.quiet)
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+
+
+class BypassKeepsRelevanceFilterTests(PosterTestCase):
+    """Fix 2 (Sleeper 2026-12-09): the bypass does not skip the not-Android
+    filter. decide() drops a cluster with no relevant item before any
+    schedule gate runs. Moto/Lenovo (49677417) posted because the headline
+    names Motorola, which is on the Android OEM include list, not because a
+    bypass skipped the filter."""
+
+    def test_motorola_lenovo_is_relevant_because_it_names_motorola(self) -> None:
+        for title in MOTO_LENOVO:
+            it = self.item(title)
+            self.assertEqual(it.relevant, "motorola" in title.lower(), title)
+        self.assertTrue(self.item(MOTO_LENOVO[0]).relevant)
+        self.assertFalse(self.item(MOTO_LENOVO[1].replace("Motorola's", "The")).relevant)
+
+    def test_a_not_android_story_cannot_ride_the_cap_or_gap_bypass(self) -> None:
+        # WhatsApp scam warnings: two outlets, score 4, not Android.
+        pair = [self.item(WHATSAPP_SCAM[0], "androidheadlines"), self.item(WHATSAPP_SCAM[1], "gsmarena")]
+        self.assertFalse(any(i.relevant for i in pair))
+        for posted in (self.v2_posts(8), self.v2_posts(9), self.v2_posts(1, hours_ago=0.5)):
+            to_post, clusters = self.poll(pair, posted)
+            self.assertEqual(to_post, [], self.explain(clusters, to_post))
+            self.assertTrue(all(c.skip == "not Android-related" for c in clusters),
+                            self.explain(clusters, to_post))
+        # Two outlets and a score of 4 once the titles cluster (as in the live log).
+        one = poster.Cluster(items=pair)
+        poster.score_cluster(one, self.cfg, self.now)
+        self.assertEqual(one.score, 4.0)
+        self.assertGreaterEqual(len(one.outlets), 2)
+
+
+class CouldDebutTests(PosterTestCase):
+    """Fix 3: could/may/might + debut is a rumor hedge, may have a word or two
+    in between, and never earns the debut +1."""
+
+    def test_pr68_pattern_survived_and_matches_the_real_titles(self) -> None:
+        for title in (S27_COULD_DEBUT, S27_MAY_DEBUT):
+            it = self.item(title, "phonearena")
+            self.assertIn("rumor", it.flags, title)
+            self.assertRegex(it.flags["rumor"], r"(?i)(could|may) debut")
+
+    def test_words_between_the_hedge_and_debut(self) -> None:
+        for title in (
+            "Galaxy S27 could also debut with a new chip",
+            "Pixel 11a may finally debut in March",
+            "Galaxy S27 Ultra might debut next to the Fold",
+        ):
+            self.assertIn("rumor", self.item(title).flags, title)
+        for title in (
+            "Xiaomi 18 will debut on December 10",
+            "Pixel 11 launches May 20 with a big debut",
+            "Samsung may not debut the S27 in January",
+        ):
+            self.assertNotIn("rumor", self.item(title).flags, title)
+
+    def test_config_and_code_carry_the_same_pattern(self) -> None:
+        patterns = self.cfg["scoring"]["penalties"]["rumor"]["patterns"]
+        self.assertIn(poster.HEDGED_DEBUT_PATTERN, patterns)
+
+    def test_debut_bonus_does_not_apply_after_could_may_might(self) -> None:
+        for title in (S27_COULD_DEBUT, S27_MAY_DEBUT, "Pixel 11a might also debut in March"):
+            self.assertEqual(self.item(title).bonus, {}, title)
+        solo = self.cluster([self.item(S27_COULD_DEBUT, "phonearena")])
+        self.assertFalse(any("keywords" in p for p in solo.breakdown), solo.breakdown)
+        self.assertIn("rumor", solo.flags)
+
+    def test_debut_bonus_still_applies_to_real_debuts(self) -> None:
+        for title in ("Xiaomi 18 will debut on December 10", "Honor Magic 9 debuts with a bigger battery",
+                      "Galaxy S27 could debut in March, Samsung will launch the Edge"):
+            self.assertTrue(self.item(title).bonus, title)
+        self.assertIn("debut", self.item("Xiaomi 18 will debut on December 10").bonus)
+        # The hedged debut is skipped but the real launch word still scores.
+        mixed = self.item("Galaxy S27 could debut in March, Samsung will launch the Edge")
+        self.assertEqual(sorted(mixed.bonus), ["launch"])
+
+    def test_the_two_outlet_s27_cluster_loses_the_debut_point(self) -> None:
+        cl = self.cluster([self.item(S27_COULD_DEBUT, "phonearena"),
+                           self.item(S27_DYNAMIC_ISLAND, "androidheadlines")])
+        self.assertEqual(cl.score, 4.0)  # 2 outlets x2, no debut +1 (was 5.0)
+        self.assertNotIn("keywords", " ".join(cl.breakdown))
+        # Per README: the soft rumor hedge still needs every title, so the
+        # fact-reporting second outlet keeps the -2.5 off. Unchanged here.
+        self.assertNotIn("rumor", cl.flags)
+
+    def test_could_arrive_and_the_debut_pattern_are_not_extended(self) -> None:
+        # Held for Cole: only the debut pattern changed. It does not reach
+        # arrive, and could/may/might + launch keeps whatever the older
+        # patterns already did.
+        for title in ("Pixel 11 may arrive early", "Galaxy S27 could land in March"):
+            self.assertNotIn("rumor", self.item(title).flags, title)
+        self.assertIsNone(poster.HEDGED_DEBUT_RE.search("Galaxy S27 could launch in March"))
+        self.assertIsNone(poster.HEDGED_DEBUT_RE.search("Pixel 11 may arrive early"))
+
+
+class SharedProductNameDedupeTests(PosterTestCase):
+    """Fix 4: the Gemini Notebook redesign was deduped against Nano Banana 3
+    (post 49630156) on the shared stems nano/banana/3. A bare 3-stem match
+    needs those words to lead both headlines."""
+
+    def nano_post(self) -> dict:
+        return self.record(NANO_BANANA_POST, by="AndroidNews", post_id=49630156,
+                           url="https://lemdro.example/post/49630156")
+
+    def test_notebook_headlines_are_not_the_nano_banana_story(self) -> None:
+        for title in (NOTEBOOK_COMICS, NOTEBOOK_TRICK, NOTEBOOK_REDESIGN):
+            self.assertEqual(poster.rare_stem_overlap(title, NANO_BANANA_POST), set(), title)
+        self.assertEqual(poster.lead_stems(NANO_BANANA_POST), ["nano", "banana", "3"])
+        self.assertNotIn("nano", poster.lead_stems(NOTEBOOK_COMICS))
+
+    def test_the_notebook_cluster_is_not_deduped_against_post_49630156(self) -> None:
+        items = [
+            self.item(NOTEBOOK_COMICS, "authority-media", url="https://aa.example/notebook"),
+            self.item(NOTEBOOK_TRICK, "valnet", url="https://ap.example/notebook"),
+        ]
+        sim = poster.prepare(items, self.cfg)
+        cl = poster.Cluster(items=items)
+        hit = poster.community_hit(cl, [self.nano_post()], sim, 0.5, 0.8)
+        self.assertIsNone(hit)
+        to_post, clusters = self.poll(items, lemmy=[self.nano_post()])
+        self.assertFalse(any("49630156" in (c.skip or "") for c in clusters),
+                         self.explain(clusters, to_post))
+
+    def test_real_nano_banana_duplicates_are_still_deduped(self) -> None:
+        for title in (NANO_BANANA_STYLE, NANO_BANANA_RELEASE, NANO_BANANA_POST):
+            self.assertTrue(poster.rare_stem_overlap(title, NANO_BANANA_POST), title)
+        items = [self.item(NANO_BANANA_STYLE, "droidlife"), self.item(NANO_BANANA_RELEASE, "vox")]
+        cl = poster.Cluster(items=items)
+        sim = poster.prepare(items, self.cfg)
+        hit = poster.community_hit(cl, [self.nano_post()], sim, 0.5, 0.8)
+        self.assertIn("49630156", hit)
+
+    def test_other_three_stem_and_two_stem_dedupes_are_unchanged(self) -> None:
+        self.assertTrue(poster.rare_stem_overlap(HUAWEI_A, HUAWEI_B))
+        self.assertTrue(poster.rare_stem_overlap(HUMAN_ADDRESS, ENGADGET_ADDRESS))
+        self.assertTrue(poster.rare_stem_overlap(
+            "Android 18 Beta 1 is available for Pixel phones months early",
+            "Google rolling out Android 18 Beta 1 for Pixel"))
+
+
+class NothingCmfEssentialBrandTests(PosterTestCase):
+    """Fix 5: Nothing, CMF and Essential are Android brands. Nothing Ear (note)
+    was dropped as not Android-related on Nov 24 and Dec 8."""
+
+    def test_the_dec_8_nothing_ear_note_headlines_are_relevant(self) -> None:
+        for title in (NOTHING_EAR_9TO5, NOTHING_EAR_AA):
+            self.assertTrue(self.item(title).relevant, title)
+        to_post, clusters = self.poll([
+            self.item(NOTHING_EAR_9TO5, "9to5", published=self.now - timedelta(hours=3)),
+            self.item(NOTHING_EAR_AA, "authority-media", published=self.now - timedelta(hours=3)),
+        ])
+        self.assertNotEqual(clusters[0].skip, "not Android-related", self.explain(clusters, to_post))
+
+    def test_brand_names(self) -> None:
+        for title in (
+            "CMF Watch 3 Pro gets a new colorway",
+            "CMF Phone 2 Pro review: a lot of phone for the price",
+            "Nothing Headphone (1) gets a big update",
+            "Nothing\u2019s next phone has a new Glyph light",
+            "Nothing OS 4.0 beta is rolling out",
+            "Essential Space is coming to more phones",
+            "Essential announces its first AI pin",
+            "Nothing Phone (3a) Lite arrives in March",
+        ):
+            self.assertTrue(self.item(title).relevant, title)
+
+    def test_ordinary_english_words_do_not_make_a_story_android(self) -> None:
+        for title in (
+            "There is nothing to see in this essential guide",
+            "Nothing to Lose: essential apps for Windows 12",
+            "Nothing but the best, and essential tips for your Mac",
+            "Essential tips for your next road trip",
+        ):
+            self.assertFalse(self.item(title).relevant, title)
+
+    def test_brand_family_guard_knows_nothing_and_cmf(self) -> None:
+        self.assertEqual(poster.title_brand_families("CMF Watch 3 Pro"), {"nothing"})
+        self.assertEqual(poster.title_brand_families("Nothing Ear (note) launches"), {"nothing"})
+        self.assertTrue(poster.title_brand_conflict("CMF Watch 3 Pro launches", "Xiaomi 18 launches"))
