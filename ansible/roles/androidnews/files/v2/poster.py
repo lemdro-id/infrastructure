@@ -210,7 +210,7 @@ _GENERIC_HEADLINE_SURFACES = (
     "lite", "fe", "xl", "note", "tab", "watch", "buds", "edge",
     "neo", "tablet", "earbuds", "flex", "duo",
     "oneplus", "xiaomi", "motorola", "moto", "huawei", "oppo", "vivo",
-    "honor", "realme", "nothing", "sony", "apple", "microsoft", "amazon",
+    "honor", "realme", "nothing", "cmf", "sony", "apple", "microsoft", "amazon",
     "meta", "nokia", "lenovo", "asus", "zte", "redmi", "poco", "razr",
     "iphone", "ipad", "qualcomm", "mediatek", "gemini",
     "oneui", "wearos", "chromeos", "hyperos", "coloros", "oxygenos",
@@ -271,6 +271,7 @@ _BRAND_ALIASES = {
     "asus": "asus",
     "zte": "zte",
     "nothing phone": "nothing",
+    "nothing ear": "nothing", "nothing os": "nothing", "cmf": "nothing",
     "fairphone": "fairphone",
 }
 _BRAND_RE = re.compile(
@@ -684,6 +685,25 @@ HARD_RUMOR_HIT = re.compile(
 )
 
 
+# "could debut", "may finally debut", "might also debut". A hedged debut is a
+# rumor, not an announcement, so it must not earn the +1 "debut" keyword bonus
+# (Sleeper 2026-12-09: "Galaxy S27 series could debut ..." got +1). Up to two
+# plain words may sit between the hedge and "debut". Letters only, so "May 20
+# debut" (the month) does not match. config.yaml scoring.penalties.rumor
+# carries the same pattern; a unit test keeps the two identical.
+HEDGED_DEBUT_PATTERN = (
+    r"\b(?:could|may|might)(?:\s+(?!(?:will|to|be|not|have|has)\b)[a-z-]+){0,2}\s+debuts?\b"
+)
+HEDGED_DEBUT_RE = re.compile(HEDGED_DEBUT_PATTERN, re.I)
+
+
+def _hedged_debut(title: str, match: re.Match) -> bool:
+    """True when this "debut" keyword hit is the tail of a could/may/might hedge."""
+    if not re.fullmatch(r"debuts?", match.group(0), re.I):
+        return False
+    return any(h.end() == match.end() for h in HEDGED_DEBUT_RE.finditer(title))
+
+
 def _leak_hit_is_false_positive(title: str) -> bool:
     """True when every leak/leaks/leaked in the title is a memory/data leak."""
     leaks = list(RUMOR_LEAK_WORD.finditer(title))
@@ -727,7 +747,8 @@ class Classifier:
             if re.search(r"\bgemini\b", hit, re.I) and AI_FEATURE_COMPETITORS.search(hay):
                 del item.flags["ai_feature"]
         for p in self.bonus_res:
-            m = p.search(hay)
+            # First hit that is not a hedged "could debut" (that one earns no +1).
+            m = next((m for m in p.finditer(hay) if not _hedged_debut(hay, m)), None)
             if m:
                 item.bonus[m.group(0).lower()] = p.pattern
         src = self.source_cfg.get(item.source_id, {})
@@ -1546,6 +1567,24 @@ def rare_stems(title: str) -> set[str]:
     return {t for t in tokens(title) if t not in GENERIC_STEMS and t not in WEAK_STEMS}
 
 
+LEAD_WINDOW = 3          # rare stems that count as a headline's lead subject
+MIN_STEM_MATCH = 3       # a match on exactly this many shared stems needs a shared lead
+
+
+def lead_stems(title: str) -> list[str]:
+    """The first few rare stems of a headline, in order: its lead subject
+    ("Nano Banana 3" in "Google launches Nano Banana 3 with ...",
+    "Notebook" in "Gemini Notebook can now ... with Nano Banana 3")."""
+    out: list[str] = []
+    for t in tokens(title):
+        if t in GENERIC_STEMS or t in WEAK_STEMS:
+            continue
+        out.append(t)
+        if len(out) == LEAD_WINDOW:
+            break
+    return out
+
+
 def rare_stem_overlap(a: str, b: str) -> set[str]:
     """Shared rare stems when the titles are the same story, else empty.
 
@@ -1561,6 +1600,16 @@ def rare_stem_overlap(a: str, b: str) -> set[str]:
         return set()
     shared = rare_stems(a) & rare_stems(b)
     if not shared:
+        return set()
+    # The bare 3-stem match is the weakest evidence: no 5+ character word is
+    # required. It holds only when the shared words lead BOTH headlines. A
+    # product name leading one headline and tacked on as a feature in the
+    # other ("Google launches Nano Banana 3" vs "Gemini Notebook can now turn
+    # notes into comics with Nano Banana 3") is a different story, because
+    # the lead subjects differ. Sleeper 2026-12-09. Two-stem matches (which
+    # already need a 5+ character word) and 4+ stem matches are unchanged.
+    if len(shared) == MIN_STEM_MATCH and not (
+            shared & set(lead_stems(a)) and shared & set(lead_stems(b))):
         return set()
     distinctive = {s for s in shared if s not in HARDWARE_STEMS and not _number_stem(s)}
     if len(shared) >= 3 or (len(shared) >= 2 and any(len(s) >= 5 for s in distinctive)):
@@ -1787,6 +1836,8 @@ def decide(
     # A story that does not qualify is skipped and the next queued story is
     # considered, so a lower-ranked bypass or high-priority story can still
     # take the open slot.
+    # A bypass never posts past a higher-ranked queued story: see uses_bypass
+    # below (Sleeper 2026-12-09).
     def rank(c: Cluster) -> float:
         hours = (now - c.first_published).total_seconds() / 3600
         return c.score - float(sched["age_decay_per_hour"]) * hours
@@ -1807,7 +1858,32 @@ def decide(
     gap_block = bool(last_post and now - last_post < min_gap and not to_post)
     big_block = bool(to_post)
     posted_one = False
-    for cl in ord_c:
+
+    def slot_notes(c: Cluster) -> list[str]:
+        notes: list[str] = []
+        if count >= cap:
+            notes.append("cap bypass")
+        elif count >= open_general and reserved:
+            notes.append("reserved slot")
+        if gap_block:
+            notes.append("min gap bypass")
+        return notes
+
+    def postable(c: Cluster) -> bool:
+        """The link and duplicate checks that run just before a post. Sets
+        c.skip when they fail."""
+        pick_representative(c, cfg, resolve_primary, ua)
+        if not c.post_url:
+            c.skip = "no postable link (only corroborating sources)"
+            return False
+        hit = stale_source_hit(c, retained, now, dedupe_window) or \
+            community_hit(c, lemmy_records, sim, dedupe_thr, title_thr)
+        if hit:
+            c.skip = hit
+            return False
+        return True
+
+    for idx, cl in enumerate(ord_c):
         rk = rank(cl)
         if posted_one:
             cl.skip = f"queued (rank {rk:.2f}): one ordinary post per poll"
@@ -1835,22 +1911,37 @@ def decide(
                 cl.skip = (f"queued (rank {rk:.2f}): reserved high-priority slots "
                            f"({reserved} of {cap})")
                 continue
-        pick_representative(cl, cfg, resolve_primary, ua)
-        if not cl.post_url:
-            cl.skip = "no postable link (only corroborating sources)"
+        # A bypass (min gap or the rolling cap) must never post past a
+        # higher-ranked queued story. If cl only gets through on a bypass,
+        # the best-ranked story that was held back by the gap or the cap
+        # (and could take that slot: high priority once the cap is full)
+        # takes the slot instead. Sorted order, so the first hit is the top.
+        # Sleeper 2026-12-09: GrapheneOS Messaging (score 6, rank 5.2) sat
+        # queued while two lower-ranked stories bypassed the cap and gap.
+        uses_bypass = cap_bypass(cl) and (count >= cap or gap_block)
+        if uses_bypass:
+            took = False
+            for earlier in ord_c[:idx]:
+                if not (earlier.skip or "").startswith("queued (rank"):
+                    continue
+                if count >= open_general and not high_priority(earlier):
+                    continue
+                earlier.skip = None
+                if postable(earlier):
+                    notes = slot_notes(earlier) + [f"bypass slot over {cl.cid}"]
+                    earlier.decision = f"POST (ordinary, rank {rank(earlier):.2f}, {', '.join(notes)})"
+                    to_post.append(earlier)
+                    cl.skip = (f"queued (rank {rk:.2f}): bypass slot went to higher-ranked "
+                               f"{earlier.cid} (rank {rank(earlier):.2f})")
+                    posted_one = took = True
+                    break
+                # Its link or duplicate check failed (skip now says why).
+                # Try the next-best held-back story.
+            if took:
+                continue
+        if not postable(cl):
             continue
-        hit = stale_source_hit(cl, retained, now, dedupe_window) or \
-            community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr)
-        if hit:
-            cl.skip = hit
-            continue
-        notes: list[str] = []
-        if count >= cap:
-            notes.append("cap bypass")
-        elif count >= open_general and reserved:
-            notes.append("reserved slot")
-        if gap_block and cap_bypass(cl):
-            notes.append("min gap bypass")
+        notes = slot_notes(cl)
         note = (", " + ", ".join(notes)) if notes else ""
         cl.decision = f"POST (ordinary, rank {rk:.2f}{note})"
         to_post.append(cl)
