@@ -1950,6 +1950,11 @@ S26_DEFENCE = ("Samsung built its coolest Galaxy S26 variant, but you can't buy 
                "Samsung Just Announced a Galaxy S26 Variant Built for Soldiers")
 MOTO_LENOVO = ("Motorola\u2019s Pantone partnership is expanding to Lenovo laptops, tablets, and desktop PCs",
                "Motorola's Pantone Partnership Is Expanding to Lenovo Laptops, Tablets and PCs")
+# A 2-outlet Android story used as the stand-in bypass story in the queue tests.
+# The Moto/Lenovo titles above are not Android since the OEM PC filter (2026-12-09),
+# so they cannot play that role any more.
+BYPASS_PAIR = ("Samsung Galaxy S25 series gets a new camera feature in One UI",
+        "Samsung adds a new camera feature to the Galaxy S25 series in One UI")
 ONE_UI_9_LIST = "Samsung\u2019s new One UI 9 update list leaves out the Galaxy S23 FE, but there\u2019s still hope"
 WHATSAPP_SCAM = ("WhatsApp Gets Privacy-Friendly Scam Warnings That Run Locally on Your Phone\u2014Here Is How to",
                  "WhatsApp introduces a new feature to warn users about scams")
@@ -2012,8 +2017,8 @@ class BypassQueueTests(PosterTestCase):
         # the rolling cap still full (9 of 10) and the gap closed. Moto/Lenovo
         # must not take the cap-and-gap bypass past GrapheneOS.
         graphene = self.graphene()
-        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=8)
-        moto[1].title = MOTO_LENOVO[1]
+        moto = self.two_outlet(BYPASS_PAIR[0], ("authority-media", "androidheadlines"), hours=8)
+        moto[1].title = BYPASS_PAIR[1]
         posted = self.v2_posts(self.cap + 1, hours_ago=0.5)
         to_post, clusters = self.poll([graphene] + moto, posted)
         why = self.explain(clusters, to_post)
@@ -2021,16 +2026,16 @@ class BypassQueueTests(PosterTestCase):
         self.assertEqual(to_post[0].items[0].title, GRAPHENE, why)
         self.assertIn("min gap bypass", to_post[0].decision)
         self.assertIn("cap bypass", to_post[0].decision)
-        held = [c for c in clusters if c.items[0].title == MOTO_LENOVO[0]]
+        held = [c for c in clusters if c.items[0].title == BYPASS_PAIR[0]]
         self.assertIn("bypass slot went to higher-ranked", held[0].skip, why)
 
     def test_the_bypass_story_still_posts_when_it_is_the_top_of_the_queue(self) -> None:
-        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=4)
+        moto = self.two_outlet(BYPASS_PAIR[0], ("authority-media", "androidheadlines"), hours=4)
         one_ui = self.item(ONE_UI_9_LIST, "authority-media", published=self.now - timedelta(hours=1))
         to_post, clusters = self.poll(moto + [one_ui], self.v2_posts(self.cap))
         why = self.explain(clusters, to_post)
         self.assertEqual(len(to_post), 1, why)
-        self.assertEqual(to_post[0].items[0].title, MOTO_LENOVO[0], why)
+        self.assertEqual(to_post[0].items[0].title, BYPASS_PAIR[0], why)
         self.assertIn("cap bypass", to_post[0].decision)
         self.assertNotIn("bypass slot over", to_post[0].decision)
 
@@ -2039,11 +2044,11 @@ class BypassQueueTests(PosterTestCase):
         # once the rolling cap is full (cap allocation is unchanged). It ranks
         # above the older pair here, and the pair still takes the overflow.
         one_ui = self.item(ONE_UI_9_LIST, "authority-media", published=self.now - timedelta(hours=1))
-        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=9)
+        moto = self.two_outlet(BYPASS_PAIR[0], ("authority-media", "androidheadlines"), hours=9)
         to_post, clusters = self.poll([one_ui] + moto, self.v2_posts(self.cap))
         why = self.explain(clusters, to_post)
         held = [c for c in clusters if c.items[0].title == ONE_UI_9_LIST][0]
-        pair = [c for c in clusters if c.items[0].title == MOTO_LENOVO[0]][0]
+        pair = [c for c in clusters if c.items[0].title == BYPASS_PAIR[0]][0]
         self.assertGreater(poster_rank(held, self.cfg, self.now), poster_rank(pair, self.cfg, self.now), why)
         self.assertEqual(len(to_post), 1, why)
         self.assertIs(to_post[0], pair, why)
@@ -2053,20 +2058,20 @@ class BypassQueueTests(PosterTestCase):
 
     def test_a_held_story_that_is_a_duplicate_does_not_take_the_slot(self) -> None:
         graphene = self.graphene()
-        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=7)
+        moto = self.two_outlet(BYPASS_PAIR[0], ("authority-media", "androidheadlines"), hours=7)
         human = self.record(GRAPHENE, by="Mustachius_Grumpius", post_id=1,
                             url="https://lemdro.example/post/graphene")
         to_post, clusters = self.poll([graphene] + moto, self.v2_posts(self.cap), lemmy=[human])
         why = self.explain(clusters, to_post)
-        self.assertEqual([c.items[0].title for c in to_post], [MOTO_LENOVO[0]], why)
+        self.assertEqual([c.items[0].title for c in to_post], [BYPASS_PAIR[0]], why)
 
     def test_quiet_hours_and_hard_cap_still_stop_the_slot(self) -> None:
         graphene = self.graphene(hours=9)
-        moto = self.two_outlet(MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=7)
+        moto = self.two_outlet(BYPASS_PAIR[0], ("authority-media", "androidheadlines"), hours=7)
         to_post, clusters = self.poll([graphene] + moto, self.v2_posts(self.hard))
         self.assertEqual(to_post, [], self.explain(clusters, to_post))
         quiet_items = [self.graphene(hours=1)] + self.two_outlet(
-            MOTO_LENOVO[0], ("authority-media", "androidheadlines"), hours=2)
+            BYPASS_PAIR[0], ("authority-media", "androidheadlines"), hours=2)
         to_post, clusters = self.poll(quiet_items, self.v2_posts(self.cap, now=self.quiet),
                                       now=self.quiet)
         self.assertEqual(to_post, [], self.explain(clusters, to_post))
@@ -2079,12 +2084,12 @@ class BypassKeepsRelevanceFilterTests(PosterTestCase):
     names Motorola, which is on the Android OEM include list, not because a
     bypass skipped the filter."""
 
-    def test_motorola_lenovo_is_relevant_because_it_names_motorola(self) -> None:
+    def test_motorola_lenovo_is_dropped_by_the_oem_pc_filter(self) -> None:
+        # Before the OEM PC filter (2026-12-09) these were relevant because the
+        # headline names Motorola. They name an OEM and laptops/PCs, so they are
+        # now not Android, and the bypass cannot post them.
         for title in MOTO_LENOVO:
-            it = self.item(title)
-            self.assertEqual(it.relevant, "motorola" in title.lower(), title)
-        self.assertTrue(self.item(MOTO_LENOVO[0]).relevant)
-        self.assertFalse(self.item(MOTO_LENOVO[1].replace("Motorola's", "The")).relevant)
+            self.assertFalse(self.item(title).relevant, title)
 
     def test_a_not_android_story_cannot_ride_the_cap_or_gap_bypass(self) -> None:
         # WhatsApp scam warnings: two outlets, score 4, not Android.
@@ -2249,3 +2254,95 @@ class NothingCmfEssentialBrandTests(PosterTestCase):
         self.assertEqual(poster.title_brand_families("CMF Watch 3 Pro"), {"nothing"})
         self.assertEqual(poster.title_brand_families("Nothing Ear (note) launches"), {"nothing"})
         self.assertTrue(poster.title_brand_conflict("CMF Watch 3 Pro launches", "Xiaomi 18 launches"))
+
+
+class OemPcFilterTests(PosterTestCase):
+    """Mistake Not, 2026-12-09: a headline that names an OEM and says laptop,
+    notebook, PC, monitor or Windows is not Android, unless it also says Android,
+    phone, tablet, Chromebook or Wear OS. Real titles from the bot's log and feeds."""
+
+    MOTO_LAPTOPS = (
+        "Motorola\u2019s Pantone partnership is expanding to Lenovo laptops, tablets, and desktop PCs",
+        "Motorola's Pantone Partnership Is Expanding to Lenovo Laptops, Tablets and PCs",
+        "Motorola\u2019s fun colors will officially continue, coming to Lenovo laptops too",
+    )
+
+    def test_moto_lenovo_laptop_stories_are_dropped(self) -> None:
+        for title in self.MOTO_LAPTOPS:
+            self.assertTrue(self.clf.is_oem_pc_story(title), title)
+            self.assertFalse(self.item(title).relevant, title)
+
+    def test_motorola_phone_stories_are_kept(self) -> None:
+        for title in (
+            "Motorola confirms list of devices getting Android 17 updates",
+            "Motorola Razr 2026 review: a great flip phone",
+            "Motorola Edge 70 launches with a bigger battery",
+        ):
+            self.assertFalse(self.clf.is_oem_pc_story(title), title)
+            self.assertTrue(self.item(title).relevant, title)
+
+    def test_pc_words_without_an_oem_do_not_trigger(self) -> None:
+        for title in (
+            "LineageOS 24 PC port brings Android 17 to your spare laptop",
+            "That LineageOS 24 PC port is already getting a ton of fixes, and Linux app support is taking off",
+            "Backbone launches free PC Remote Play app to stream games to Android and TVs",
+        ):
+            self.assertFalse(self.clf.is_oem_pc_story(title), title)
+            self.assertTrue(self.item(title).relevant, title)
+
+    def test_oneplus_pc_unlocking_is_a_phone_feature_and_is_kept(self) -> None:
+        title = "OnePlus 15 and 15R ColorOS 17 update adds auto PC unlocking, smarter photo storage, and more"
+        self.assertFalse(self.clf.is_oem_pc_story(title))
+        self.assertTrue(self.item(title).relevant)
+        self.assertFalse(self.clf.is_oem_pc_story("OnePlus 15 gets PC unlock feature"))
+
+    def test_gemini_notebook_is_not_a_laptop(self) -> None:
+        for title in (
+            "Gemini Notebook can now turn your notes into comics with Nano Banana 3",
+            "Gemini Notebook\u2019s latest trick turns your notes into a comic book",
+        ):
+            self.assertFalse(self.clf.is_oem_pc_story(title), title)
+
+    def test_monitor_health_senses_are_kept(self) -> None:
+        for title in (
+            "Pixel Watch 5 adds a heart rate monitor",
+            "Galaxy Watch 8 gets a sleep monitor",
+            "Samsung Galaxy Watch 7 health monitor update",
+            "Pixel Watch 4 can monitor your heart rate all day",
+            "Galaxy Watch 8 will monitor sleep stages",
+        ):
+            self.assertFalse(self.clf.is_oem_pc_story(title), title)
+        self.assertTrue(self.clf.is_oem_pc_story(
+            "The Samsung Odyssey G6 G60H is the world's first 1,100Hz gaming monitor"))
+
+    def test_exception_words_keep_a_story(self) -> None:
+        for title in (
+            "Samsung Galaxy tablets get a new laptop-style keyboard",
+            "Googlebook leak shows a laptop running Android",
+            "Samsung laptop gets Wear OS companion app",
+            "Motorola laptop pairs with your phone",
+            "Lenovo Chromebook and laptop line-up grows",
+        ):
+            self.assertFalse(self.clf.is_oem_pc_story(title), title)
+
+    def test_word_boundaries(self) -> None:
+        # "PCs" matches, "PCem" does not; "PCs" inside a word does not.
+        self.assertTrue(self.clf.is_oem_pc_story("Lenovo PCs get a redesign"))
+        self.assertFalse(self.clf.is_oem_pc_story("Lenovo PCemulator arrives"))
+        self.assertFalse(self.clf.is_oem_pc_story("Lenovo laptoping is not a word"))
+
+    def test_tablet_only_counts_when_it_comes_before_the_laptop(self) -> None:
+        self.assertTrue(self.clf.is_oem_pc_story(
+            "Motorola\u2019s Pantone partnership is expanding to Lenovo laptops, tablets, and desktop PCs"))
+        self.assertFalse(self.clf.is_oem_pc_story("Samsung tablets and laptops get One UI 9"))
+
+    def test_url_categories_do_not_count(self) -> None:
+        it = self.item("Motorola Edge 70 launches with a bigger battery",
+                       url="https://www.androidcentral.com/chromebooks-laptops/motorola-edge-70")
+        self.assertTrue(it.relevant)
+
+    def test_cluster_of_moto_lenovo_titles_is_not_android(self) -> None:
+        items = [self.item(t, o) for t, o in zip(self.MOTO_LAPTOPS[:2], ("authority-media", "androidheadlines"))]
+        to_post, clusters = self.poll(items)
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertTrue(all(c.skip == "not Android-related" for c in clusters), self.explain(clusters, to_post))

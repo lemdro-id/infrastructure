@@ -725,6 +725,12 @@ class Classifier:
         filt = config.get("filters") or {}
         self.include2 = [re.compile(p, re.I) for p in filt.get("include_unless_excluded") or []]
         self.exclude2 = [re.compile(p, re.I) for p in filt.get("exclude_title_or_url") or []]
+        oem_pc = filt.get("oem_pc") or {}
+        self.oem = [re.compile(p, re.I) for p in oem_pc.get("oems") or []]
+        self.pc_terms = [re.compile(p, re.I) for p in oem_pc.get("pc_terms") or []]
+        self.pc_keep = [re.compile(p, re.I) for p in oem_pc.get("keep_if") or []]
+        self.pc_tablet = re.compile(oem_pc["tablet"], re.I) if oem_pc.get("tablet") else None
+        self.pc_model = re.compile(oem_pc["model_codes"], re.I) if oem_pc.get("model_codes") else None
         self.primary_domains = [d.lower() for d in config.get("primary_link_domains") or []]
         self.source_cfg = {s["id"]: s for s in config.get("sources") or []}
 
@@ -761,6 +767,8 @@ class Classifier:
             hay2 = f"{item.title} {item.url}"
             item.relevant = any(p.search(hay2) for p in self.include) or (
                 any(p.search(hay2) for p in self.include2) and not any(p.search(hay2) for p in self.exclude2))
+        if item.relevant and self.is_oem_pc_story(item.title):
+            item.relevant = False
         # Outbound links to primary/official pages (layer-1 matching).
         own = urllib.parse.urlparse(item.norm_url).netloc
         for link in item.links:
@@ -774,6 +782,34 @@ class Classifier:
                 if path.count("/") < 2 or len(path) < 12 or re.search(r"/(tag|category|author|topics?)/", path):
                     continue
                 item.primary_links.add(n)
+
+
+    def is_oem_pc_story(self, title: str) -> bool:
+        """True when the headline names an OEM and a PC word (laptop, notebook,
+        PC, monitor, Windows) and has no Android signal (Android, phone, tablet,
+        Chromebook, Wear OS, a phone model name). filters.oem_pc in config.yaml.
+
+        The tablet signal does not count when a laptop or PC is named first:
+        "Motorola's Pantone partnership is expanding to Lenovo laptops, tablets,
+        and desktop PCs" is a laptop/PC story."""
+        if not self.oem:
+            return False
+        text = html.unescape(title or "").replace("\u2019", "'")
+        if not any(p.search(text) for p in self.oem):
+            return False
+        pc = [m for p in self.pc_terms for m in p.finditer(text)]
+        if not pc:
+            return False
+        if any(p.search(text) for p in self.pc_keep):
+            return False
+        if self.pc_model and self.pc_model.search(text):
+            return False
+        if self.pc_tablet:
+            first_pc = min(m.start() for m in pc)
+            tablets = [m.start() for m in self.pc_tablet.finditer(text)]
+            if any(t < first_pc for t in tablets):
+                return False
+        return True
 
 
 def drop_boilerplate_links(items: list[Item], max_per_source: int = 2) -> None:

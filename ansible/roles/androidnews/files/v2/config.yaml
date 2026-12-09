@@ -224,6 +224,37 @@ filters:
     - '\b(search ads?|google ads|adsense|ad ?tech|advertis\w*|google cloud|workspace|vertex|enterprise|gemini api|antitrust|doj)\b'
     - '\b(homepage|google search|search (button|engine|results))\b'
 
+  # OEM PC stories (Mistake Not, 2026-12-09). A headline that names one of these
+  # OEMs AND says laptop, notebook, PC, monitor or Windows is not Android, unless
+  # it also says Android, phone/smartphone, tablet, Chromebook or Wear OS. Title
+  # only (a URL category such as /chromebooks-laptops/ does not count), word
+  # boundaries, case-insensitive. "Notebook" counts only when it is a laptop:
+  # not Gemini Notebook, NotebookLM, a notebook app, or "notebook-style" (the
+  # folding shape of a phone). "Monitor" does not count after heart rate, sleep,
+  # health, fitness, blood or activity. "Phone" as a verb ("Camera phones home")
+  # does not count as the phone exception.
+  oem_pc:
+    oems:
+      - '\b(samsung|galaxy|motorola|moto|lenovo|xiaomi|redmi|poco|oneplus|oppo|vivo|iqoo|realme|honor|asus|rog|sony|xperia)\b'
+      - '\b(nothing|cmf|essential|huawei|zte|nubia|red ?magic|hmd|nokia|tecno|infinix|meizu|fairphone|acer|dell|msi|razer|lg)\b'
+    pc_terms:
+      # "PC unlocking" (a phone feature: unlock your PC with the phone) is not a PC story.
+      - '\blaptops?\b'
+      - '\bpcs?\b(?![- ]?unlock\w*)'
+      - '\bwindows\b'
+      - '(?<!gemini )\bnotebooks?\b(?![- ]?(lm\b|app\b|apps\b|style\b))'
+      - '(?<!\bheart[- ]rate )(?<!\bsleep )(?<!\bhealth )(?<!\bfitness )(?<!\bblood )(?<!\bactivity )\bmonitors?\b(?!\s+(?:your|my|our|their|its|his|her|the|sleep|heart|health|stress|activity|blood|steps|fitness)\b)'
+    keep_if:
+      - '\bandroid\b'
+      - '\b(smart)?phones?\b(?!\s+home\b)'
+      - '\b(chromebooks?|wear ?os)\b'
+      # "Tablet" is an Android signal only when the laptop/PC is not the point of
+      # the headline: "Motorola's Pantone ... Lenovo laptops, tablets, and desktop
+      # PCs" is a laptop/PC story. Handled in poster.Classifier.is_oem_pc_story.
+    tablet: '\btablets?\b'
+    # Device model names count as the phone exception ("OnePlus 15 ... PC unlocking").
+    model_codes: '\b(?:oneplus|oppo|vivo|xiaomi|redmi|poco|realme|honor|pixel|galaxy|moto|razr|nothing phone|cmf phone)\s+\d'
+
 # owner groups: outlets with the same owner count as ONE independent outlet.
 #  Valnet: Android Police, XDA (verified: valnetinc.com/en/technology)
 #  Authority Media: Android Authority (independent; not Valnet)
