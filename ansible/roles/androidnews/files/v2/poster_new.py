@@ -1,0 +1,2179 @@
+#!/usr/bin/env python3
+"""AndroidNews poster v2 for lemdro.id (!android).
+
+What changed from v1:
+  * Polls every 10-15 min (cron) and posts throughout the day instead of
+    burning a calendar-day cap right after midnight PT.
+  * Clusters the same story across feeds (layered matching), scores impact by
+    independent-outlet coverage (owners de-duplicated), official sources and
+    keywords, minus penalties for deals, listicles, opinion, rumors, etc.
+  * Big stories (3+ independent outlets) post on the next poll, 24/7.
+    Ordinary stories with 2+ independent outlets post on this poll too.
+    A single-outlet ordinary story waits `ordinary_min_dwell_minutes`,
+    then queues and drains at most one per `min_gap_minutes`, best-first,
+    outside quiet hours. A story that qualifies for the rolling-cap
+    bypass also skips that gap.
+  * Rolling 24h cap (not reset at midnight). The last reserved slots are
+    high-priority only (score >= high_priority_min_score, or a privacy flag).
+    Big stories, and ordinary stories with enough independent outlets and
+    that score, may overflow up to cap + big_overflow. Those ordinary
+    stories also skip the min gap. Quiet hours, the hard cap, and one
+    ordinary post per poll still apply.
+  * 48h dedupe by normalized URL, by story cluster, and by rare headline
+    stems (3+ shared, or 2+ with one distinctive stem of 5+ characters), against
+    our own state and against recent !android posts (human and bot). Generic
+    leftovers (important, missing, part, support) are ignored, so 11+important
+    does not match. A model number plus a generic hardware word (18+camera) is
+    not enough unless the titles share a brand family, and titles that name
+    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match.
+
+Posts use the original headline and link only. No generated summaries.
+Default is --dry-run. Real posting needs --post and $ANDROIDNEWS_PASSWORD.
+Passwords and JWTs are never printed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import math
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Iterable
+from xml.etree import ElementTree as ET
+from zoneinfo import ZoneInfo
+
+import yaml
+from dateutil import parser as dateparser
+
+ROOT = Path(__file__).resolve().parent
+PT = ZoneInfo("America/Los_Angeles")
+BERLIN = ZoneInfo("Europe/Berlin")
+
+# --------------------------------------------------------------------------
+# Small helpers
+# --------------------------------------------------------------------------
+
+
+def local_name(tag: str) -> str:
+    return tag.split("}")[-1] if tag else tag
+
+
+def parse_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = dateparser.parse(value)
+    except (ValueError, OverflowError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+TRACKING_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+    "fbclid", "gclid", "mc_cid", "mc_eid", "ref", "s", "src", "source",
+}
+
+
+def normalize_url(url: str) -> str:
+    url = (url or "").strip()
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    if host.startswith("m."):
+        host = host[2:]
+    pairs = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False)
+        if k.lower() not in TRACKING_PARAMS
+    ]
+    query = urllib.parse.urlencode(sorted(pairs))
+    path = parsed.path.rstrip("/") or "/"
+    return f"https://{host}{path}" + (f"?{query}" if query else "")
+
+
+def fmt(dt: datetime | None, tz: ZoneInfo = PT) -> str:
+    if dt is None:
+        return "?"
+    local = dt.astimezone(tz)
+    return local.strftime(f"%a %m-%d %H:%M {local.tzname()}")
+
+
+def fmt2(dt: datetime | None) -> str:
+    """PT (bot logic) plus Berlin (Cole)."""
+    if dt is None:
+        return "?"
+    return f"{fmt(dt, PT)} / {dt.astimezone(BERLIN).strftime('%H:%M %Z')}"
+
+
+# --------------------------------------------------------------------------
+# Text: tokens, entities, events
+# --------------------------------------------------------------------------
+
+# Headline filler: verbs/adjectives every outlet uses, which should not make
+# two different stories look alike.
+STOPWORDS = set(
+    """
+    a an the and or but of to for in on at by with from as is are was were be been being it its
+    this that these those you your yours we our they their them he she his her i me my
+    here here's heres what whats what's how why when where who which there that's
+    now new just finally officially still also even more most less very really big huge
+    gets get got getting will would could can may might should must has have had having do does did
+    about into over after before than then up down out off all any some every no not only
+    first one two three latest next major minor update updates updated report reports reportedly
+    says said say confirms confirmed official announces announced launches launched launch
+    rolls rolling roll out available arrives arriving comes coming brings bring adds add adding
+    lets let make makes making give gives giving takes take finally soon today week weekend
+    google's samsung's u gallery video exclusive breaking via vs series lineup right quietly
+    """.split()
+)
+
+TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9.+]*[a-z0-9+]|[a-z0-9]")  # hyphens split compounds
+
+
+SYNONYMS: list[tuple[re.Pattern[str], str]] = []
+
+
+def set_synonyms(mapping: dict[str, list[str]] | None) -> None:
+    """config `synonyms`: canonical token -> phrases that mean the same story topic."""
+    SYNONYMS.clear()
+    for canon, phrases in (mapping or {}).items():
+        for ph in phrases:
+            SYNONYMS.append((re.compile(r"\b" + ph + r"\b", re.I), f" {canon} "))
+
+
+def tokens(text: str) -> list[str]:
+    text = html.unescape(text or "").lower().replace("\u2019", "'").replace("\u2018", "'")
+    for rx, canon in SYNONYMS:
+        text = rx.sub(canon, text)
+    text = re.sub(r"\[[^\]]*\]|\((?:update|updated|u)[^)]*\)", " ", text)
+    text = re.sub(r"'s\b", "", text)
+    out = []
+    for tok in TOKEN_RE.findall(text):
+        tok = tok.strip(".-")
+        if not tok or tok in STOPWORDS:
+            continue
+        out.append(stem(tok))
+    return [t for t in out if t not in STOPWORDS]
+
+
+def stem(tok: str) -> str:
+    """Tiny, consistent suffix stripper (not pretty, just stable):
+    leaks/leaked/leaking -> leak, release/released/releasing -> releas."""
+    if any(ch.isdigit() for ch in tok) or len(tok) <= 3 or "-" in tok:
+        return tok
+    for suf in ("ies", "es", "s"):
+        if tok.endswith(suf) and not tok.endswith("ss") and len(tok) - len(suf) >= 3:
+            tok = tok[: -len(suf)] + ("y" if suf == "ies" else "")
+            break
+    if tok.endswith("ly") and len(tok) > 6:
+        tok = tok[:-2]
+    for suf in ("ing", "ed"):
+        if tok.endswith(suf) and len(tok) - len(suf) >= 3:
+            tok = tok[: -len(suf)]
+            if len(tok) > 3 and tok[-1] == tok[-2] and tok[-1] not in "aeiouls":
+                tok = tok[:-1]
+            break
+    if tok.endswith("e") and len(tok) > 3:
+        tok = tok[:-1]
+    return tok
+
+
+# Surface forms. stem() is applied so the set matches tokens()
+# ("google" -> "googl", "phone" -> "phon", "update" -> "updat").
+# Company and product-line words are excluded on purpose: "Galaxy S26 Ultra"
+# must not match "Galaxy S27 Ultra" on galaxy+ultra alone. Model codes
+# (s26, s27) still count as rare stems.
+_GENERIC_HEADLINE_SURFACES = (
+    "android", "google", "samsung", "pixel", "galaxy",
+    "phone", "phones", "smartphone", "smartphones",
+    "app", "apps", "update", "updates",
+    "news", "device", "devices", "mobile",
+    "feature", "features", "user", "users",
+    "version", "versions", "release", "releases", "rollout", "rollouts", "official",
+    "global", "worldwide", "model", "models", "series",
+    "ultra", "pro", "plus", "max", "mini", "fold", "flip",
+    "lite", "fe", "xl", "note", "tab", "watch", "buds", "edge",
+    "neo", "tablet", "earbuds", "flex", "duo",
+    "oneplus", "xiaomi", "motorola", "moto", "huawei", "oppo", "vivo",
+    "honor", "realme", "nothing", "cmf", "sony", "apple", "microsoft", "amazon",
+    "meta", "nokia", "lenovo", "asus", "zte", "redmi", "poco", "razr",
+    "iphone", "ipad", "qualcomm", "mediatek", "gemini",
+    "oneui", "wearos", "chromeos", "hyperos", "coloros", "oxygenos",
+    "harmonyos", "snapdragon", "exynos", "dimensity", "tensor",
+    "ai", "os", "ui", "tv", "xr", "ios", "chrome", "chromebook",
+    "play", "store",
+)
+GENERIC_STEMS = frozenset(stem(w) for w in _GENERIC_HEADLINE_SURFACES)
+
+# Adjectives/nouns that survive STOPWORDS and GENERIC_STEMS but still
+# shouldn't identify a story. "Pixel 11" plus "missing" / "important" /
+# "part" must not merge or dedupe unrelated stories about the same phone.
+_WEAK_HEADLINE_SURFACES = (
+    "important", "importance",
+    "missing", "missed", "miss",
+    "part", "parts",
+    "support", "supports", "supported",
+)
+WEAK_STEMS = frozenset(stem(w) for w in _WEAK_HEADLINE_SURFACES)
+
+# Hardware/spec nouns that survive STOPWORDS, GENERIC_STEMS, and WEAK_STEMS
+# but still should not identify a story when paired only with a number.
+# Kept out of WEAK_STEMS so same-brand camera coverage can still match on
+# 18+camera, and so clustering residual cosine is unchanged.
+_HARDWARE_HEADLINE_SURFACES = (
+    "camera", "cameras",
+    "display", "displays",
+    "screen", "screens",
+    "battery", "batteries",
+    "charge", "charger", "chargers", "charging", "charges", "charged",
+    "design", "designs",
+    "price", "prices", "pricing",
+)
+HARDWARE_STEMS = frozenset(stem(w) for w in _HARDWARE_HEADLINE_SURFACES)
+
+# Canonical brand families for the rare-stem conflict guard. A headline
+# that names Xiaomi is not the same story as one that names iPhone/Oppo,
+# even if they share "18" and "camera". Aliases keep "iPhone" and "Apple"
+# in the same family so genuine duplicates still match.
+_BRAND_ALIASES = {
+    "apple": "apple", "iphone": "apple", "ipad": "apple",
+    "samsung": "samsung", "galaxy": "samsung",
+    "google": "google", "pixel": "pixel",
+    "motorola": "motorola", "moto": "motorola", "razr": "motorola",
+    "xiaomi": "xiaomi", "redmi": "xiaomi", "poco": "xiaomi",
+    "oneplus": "oneplus",
+    "huawei": "huawei",
+    "oppo": "oppo",
+    "vivo": "vivo",
+    "honor": "honor",
+    "realme": "realme",
+    "sony": "sony",
+    "microsoft": "microsoft",
+    "amazon": "amazon",
+    "meta": "meta",
+    "nokia": "nokia",
+    "lenovo": "lenovo",
+    "asus": "asus",
+    "zte": "zte",
+    "nothing phone": "nothing",
+    "nothing ear": "nothing", "nothing os": "nothing", "cmf": "nothing",
+    "fairphone": "fairphone",
+}
+_BRAND_RE = re.compile(
+    r"\b(" + "|".join(re.escape(n) for n in sorted(_BRAND_ALIASES, key=len, reverse=True)) + r")\b",
+    re.I,
+)
+
+
+def title_brand_families(title: str) -> set[str]:
+    """Canonical phone/OEM brand families named in a headline."""
+    text = html.unescape(title or "").replace("\u2019", "'").replace("\u2018", "'")
+    return {_BRAND_ALIASES[m.group(1).lower()] for m in _BRAND_RE.finditer(text)}
+
+
+def title_brand_conflict(a: str, b: str) -> bool:
+    """True when both titles name brands and those families do not overlap."""
+    ba, bb = title_brand_families(a), title_brand_families(b)
+    return bool(ba) and bool(bb) and ba.isdisjoint(bb)
+
+
+def _number_stem(tok: str) -> bool:
+    """Bare numbers and numeric specs (18, 11, 9.5, 200mp), not model codes (s26)."""
+    return bool(tok) and (tok[0].isdigit() or bool(VERSION_RE.match(tok)))
+
+
+# Product-line anchors. A strong entity is an anchor plus the model words /
+# numbers after it, e.g. "Galaxy Z Fold 8", "Razr Flex", "One UI 9.5",
+# "Android 17 QPR2", "Pixel 11 Pro". Model codes like S26, A57, Raptor27 too.
+ANCHORS = {
+    "pixel", "galaxy", "android", "one ui", "wear os", "chromeos", "oneplus", "redmi", "poco", "razr", "moto",
+    "nothing phone", "cmf phone", "coloros", "hyperos", "oxygenos", "magic os", "harmonyos", "xperia", "zenfone",
+    "rog phone", "fairphone", "iphone", "ipad", "ios", "gemini", "tensor", "snapdragon", "dimensity", "exynos",
+    "googlebook", "chromebook", "xiaomi", "vivo", "oppo", "honor", "realme", "motorola", "edge", "find",
+}
+MODEL_WORDS = {
+    "z", "fold", "flip", "tab", "watch", "buds", "ring", "note", "edge", "ultra", "pro", "plus", "max", "mini",
+    "lite", "fe", "xl", "flex", "duo", "neo", "gt", "nano", "flash", "signature", "duet", "studio", "tag", "go",
+    "beta", "qpr", "auto", "tv", "xr", "active", "fit", "live", "a", "s", "x", "t",
+    "fold8", "flip8", "tablet", "earbuds", "drop", "elite", "gen", "series",
+}
+MODEL_CODE_RE = re.compile(r"\b([a-z]{1,8}\d{1,4}[a-z]{0,3})\b")
+VERSION_RE = re.compile(r"^\d+(\.\d+)?[a-z]?$|^qpr\d$|^dp\d$|^(19|20)\d\d$")
+
+
+def _ent_key(words: list[str]) -> str:
+    # "fold 8" == "fold8", "one ui 9.5" == "oneui9.5": canonical form drops spaces.
+    return "".join(words)
+
+
+def strong_entities(title: str) -> set[str]:
+    text = html.unescape(title or "").replace("\u2019", "'").replace("\u2018", "'")
+    text = re.sub(r"'s\b", "", text)
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9.+]*", text)
+    low = [w.lower().rstrip(".") for w in words]
+    out: set[str] = set()
+    i = 0
+    while i < len(low):
+        anchor = None
+        if i + 1 < len(low) and f"{low[i]} {low[i+1]}" in ANCHORS:
+            anchor, j = [low[i], low[i + 1]], i + 2
+        elif low[i] in ANCHORS:
+            anchor, j = [low[i]], i + 1
+        if not anchor:
+            i += 1
+            continue
+        tail: list[str] = []
+        while j < len(low) and len(tail) < 4 and (low[j] in MODEL_WORDS or VERSION_RE.match(low[j])
+                                                  or MODEL_CODE_RE.fullmatch(low[j])):
+            tail.append(low[j])
+            j += 1
+        # trim trailing generic words ("pixel a" is fine, "galaxy series" is not)
+        while tail and tail[-1] in {"series", "a", "s", "x", "t", "go", "live", "drop"} and len(tail) == 1 and \
+                not anchor[0] in {"pixel", "galaxy"}:
+            tail.pop()
+        if tail:
+            for k in range(1, len(tail) + 1):
+                if k == 1 and tail[0] in {"z", "beta"}:
+                    continue
+                out.add(_ent_key(anchor + tail[:k]))
+        i = max(j, i + 1)
+    for m in MODEL_CODE_RE.finditer(" ".join(low)):
+        code = m.group(1)
+        if not re.fullmatch(r"(19|20)\d\d|\d+(gb|tb|mp|hz|w|mah|k|x|nm|th|nd|rd|st|m|s|h|fps)|q\d|m\d+|h\d+", code) \
+                and re.search(r"[a-z]{1,}\d", code):
+            out.add(code)
+    return out
+
+
+NAMED = [
+    "google messages", "google wallet", "google play", "play store", "google photos", "google maps", "google home",
+    "google tv", "google fi", "google voice", "google drive", "gmail", "youtube music", "youtube", "whatsapp",
+    "telegram", "signal", "chrome", "gemini", "gemini nano", "circle to search", "find hub", "find my device",
+    "android auto", "android tv", "android xr", "wear os", "pixel watch", "pixel buds", "pixel tablet", "pixel tag",
+    "pixel drop", "feature drop", "now brief", "galaxy ai", "smartthings", "quick share", "rcs", "app lock",
+    "security bulletin", "security patch", "play integrity", "material 3",
+    "material you", "magic cue", "grapheneos", "lineageos", "f-droid", "calyxos", "epic", "openai", "chatgpt",
+    "qualcomm", "mediatek", "tsmc", "verizon", "t-mobile", "at&t", "fcc", "eu", "dma", "doj", "antitrust",
+    "samsung", "google", "apple", "microsoft", "amazon", "meta", "motorola", "oneplus", "xiaomi", "nothing", "honor",
+    "oppo", "vivo", "huawei", "sony", "lenovo", "hmd", "fairphone", "garmin", "fitbit", "xreal", "aawireless",
+    "googlebook", "chromebook", "one ui", "hyperos", "coloros", "oxygenos",
+]
+NAMED_RE = re.compile(r"\b(" + "|".join(re.escape(n) for n in sorted(NAMED, key=len, reverse=True)) + r")\b", re.I)
+COMPANY_ENTITIES = {
+    "samsung", "google", "apple", "microsoft", "amazon", "meta", "motorola", "oneplus", "xiaomi", "nothing", "honor",
+    "oppo", "vivo", "huawei", "sony", "lenovo", "hmd", "fairphone", "garmin", "fitbit", "qualcomm", "mediatek", "tsmc",
+}
+NUMBER_RE = re.compile(r"(\$\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*\s?(?:mah|gb|tb|mp|hz|w|nits|%)|\b(?:19|20)\d\d\b)", re.I)
+
+
+def norm_entity(text: str) -> str:
+    t = re.sub(r"\s+", " ", text.lower()).strip()
+    t = t.replace("oneui", "one ui").replace("wearos", "wear os").replace("magicos", "magic os")
+    t = re.sub(r"qpr\s+(\d)", r"qpr\1", t)
+    t = re.sub(r"[\s,]", "", t) if t.startswith("$") else t
+    return t
+
+
+def entities(title: str) -> tuple[set[str], set[str]]:
+    """Return (strong, weak). Strong = product lines/models/versions.
+    Weak = named apps/services/companies and notable numbers."""
+    text = html.unescape(title or "").replace("\u2019", "'")
+    strong = strong_entities(text)
+    weak = {norm_entity(m.group(1)) for m in NAMED_RE.finditer(text)}
+    for m in NUMBER_RE.finditer(text):
+        weak.add(norm_entity(m.group(1)))
+    for rx, canon in SYNONYMS:  # "app verification" and "sideloading" -> one topic entity
+        if rx.search(text):
+            weak.add(canon.strip())
+    return strong, weak
+
+
+EVENT_CLASSES = {
+    "release": r"\b(roll(s|ing)? out|rollout|releas(e|es|ed)|available|out now|arriv(es|ing)|lands?|stable|"
+               r"begins?|opens?|starts?|is here|now live|goes? live|goes? global|debuts?|launch(es|ed)?)\b",
+    "announce": r"\b(announc(es|ed|ing)?|unveil(s|ed)?|introduc(es|ed)|official(ly)?|reveal(s|ed)?)\b",
+    "security": r"\b(security|vulnerab|exploit|zero-day|patch|malware|bulletin|cve-)\w*",
+    "price": r"\b(price|pricing|costs?|\$\d)",
+    "kill": r"\b(discontinu\w*|shut(s|ting)? down|kill(s|ing|ed)?|end of support|sunset\w*|removes?|dropp(ing|ed)|delet\w*)\b",
+    "leak": r"\b(leak\w*|renders?|prototype|fcc|certification|live images|hands-on images|spotted)\b",
+    "legal": r"\b(antitrust|lawsuit|court|judge|ruling|fine[sd]?|regulat\w*|ban(s|ned)?)\b",
+}
+EVENT_RES = {k: re.compile(v, re.I) for k, v in EVENT_CLASSES.items()}
+
+
+def events(title: str) -> set[str]:
+    return {k for k, rx in EVENT_RES.items() if rx.search(title or "")}
+
+
+HREF_RE = re.compile(r"""href\s*=\s*["']([^"']+)["']""", re.I)
+
+
+# --------------------------------------------------------------------------
+# Data model
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Item:
+    source_id: str
+    source_name: str
+    outlet: str
+    title: str
+    url: str
+    published: datetime | None
+    official: bool
+    role: str  # "post" or "corroborate"
+    priority: int
+    links: list[str] = field(default_factory=list)  # outbound links found in the feed body
+    norm_url: str = field(init=False)
+    toks: list[str] = field(init=False)
+    strong: set[str] = field(init=False)
+    weak: set[str] = field(init=False)
+    evs: set[str] = field(init=False)
+    flags: dict[str, str] = field(default_factory=dict)  # penalty category -> matched text
+    bonus: dict[str, str] = field(default_factory=dict)
+    relevant: bool = True
+    primary_links: set[str] = field(default_factory=set)
+
+    def __post_init__(self) -> None:
+        self.norm_url = normalize_url(self.url)
+        self.toks = tokens(self.title)
+        self.strong, self.weak = entities(self.title)
+        self.evs = events(self.title)
+
+
+@dataclass
+class Cluster:
+    items: list[Item]
+    cid: str = ""
+    score: float = 0.0
+    breakdown: list[str] = field(default_factory=list)
+    outlets: list[str] = field(default_factory=list)
+    official: bool = False
+    big: bool = False
+    rep: Item | None = None
+    post_url: str = ""
+    post_title: str = ""
+    skip: str | None = None
+    decision: str = ""
+    flags: dict[str, str] = field(default_factory=dict)
+    # Set only when the lead-entity pass unioned several greedy clusters:
+    # the item lists of the parts, and a one-line why for poster.log.
+    parts: list[list[Item]] = field(default_factory=list)
+    merge_why: str = ""
+
+    @property
+    def first_published(self) -> datetime:
+        return min(i.published for i in self.items if i.published)
+
+    @property
+    def last_published(self) -> datetime:
+        return max(i.published for i in self.items if i.published)
+
+    @property
+    def all_urls(self) -> set[str]:
+        out = {i.norm_url for i in self.items}
+        if self.post_url:
+            out.add(normalize_url(self.post_url))
+        return out
+
+
+# --------------------------------------------------------------------------
+# HTTP + feeds
+# --------------------------------------------------------------------------
+
+
+def http_get(url: str, user_agent: str, accept: str | None = None, timeout: int = 25) -> tuple[int, str, str]:
+    headers = {"User-Agent": user_agent}
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, resp.geturl(), resp.read().decode("utf-8", errors="replace")
+
+
+def parse_feed(raw: str) -> list[dict]:
+    raw = raw.lstrip("\ufeff")
+    root = ET.fromstring(raw)
+    items: list[dict] = []
+    tag = local_name(root.tag)
+    if tag in {"rss", "RDF"}:
+        nodes = [n for n in root.iter() if local_name(n.tag) == "item"]
+        for node in nodes:
+            d = {"title": "", "link": "", "date": "", "body": ""}
+            guid = ""
+            for child in list(node):
+                name = local_name(child.tag)
+                text = (child.text or "").strip()
+                if name == "title" and not d["title"]:
+                    d["title"] = text
+                elif name == "link" and not d["link"]:
+                    d["link"] = text or child.get("href") or ""
+                elif name == "guid" and not guid:
+                    guid = text
+                elif name in {"pubDate", "date", "published", "updated"} and not d["date"]:
+                    d["date"] = text
+                elif name in {"description", "encoded", "content", "summary"}:
+                    d["body"] += " " + text
+            d["link"] = d["link"] or guid
+            items.append(d)
+    elif tag == "feed":
+        for node in root:
+            if local_name(node.tag) != "entry":
+                continue
+            d = {"title": "", "link": "", "date": "", "body": ""}
+            alt = ""
+            for child in list(node):
+                name = local_name(child.tag)
+                if name == "title" and not d["title"]:
+                    d["title"] = "".join(child.itertext()).strip()
+                elif name == "link":
+                    href = child.get("href") or (child.text or "").strip()
+                    rel = child.get("rel") or "alternate"
+                    if href and rel == "alternate" and not alt:
+                        alt = href
+                    if href and not d["link"]:
+                        d["link"] = href
+                elif name == "published":
+                    d["date"] = (child.text or "").strip()
+                elif name == "updated" and not d["date"]:
+                    d["date"] = (child.text or "").strip()
+                elif name in {"content", "summary"}:
+                    d["body"] += " " + ("".join(child.itertext()) or "")
+            d["link"] = alt or d["link"]
+            items.append(d)
+    else:
+        raise ValueError(f"Unrecognized feed root: {tag}")
+    return items
+
+
+def make_item(source: dict, title: str, url: str, published: datetime | None, body: str = "") -> Item:
+    links = []
+    for href in HREF_RE.findall(html.unescape(body or "")):
+        if href.startswith("http"):
+            links.append(href)
+    return Item(
+        source_id=source["id"],
+        source_name=source.get("name") or source["id"],
+        outlet=source.get("outlet") or source["id"],
+        title=re.sub(r"\s+", " ", html.unescape(title or "")).strip(),
+        url=url,
+        published=published,
+        official=bool(source.get("official")),
+        role=source.get("role") or "post",
+        priority=int(source.get("priority") or 1),
+        links=links,
+    )
+
+
+def fetch_rss(source: dict, user_agent: str, cache_dir: Path | None, offline: bool) -> list[Item]:
+    raw = None
+    cache = cache_dir / f"{source['id']}.xml" if cache_dir else None
+    if offline and cache and cache.exists():
+        raw = cache.read_text(encoding="utf-8", errors="replace")
+    else:
+        _, _, raw = http_get(source["url"], user_agent,
+                             accept="application/rss+xml, application/atom+xml, application/xml, text/xml, */*")
+        if cache:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            cache.write_text(raw, encoding="utf-8")
+    out = []
+    for d in parse_feed(raw):
+        link = d.get("link") or ""
+        if link.startswith("/"):
+            link = urllib.parse.urljoin(source["url"], link)
+        out.append(make_item(source, d.get("title") or "", link, parse_dt(d.get("date")), d.get("body") or ""))
+    return out
+
+
+PUBLISHED_RE = re.compile(r"Published\s+([A-Z][a-z]+ \d{1,2}, \d{4})", re.IGNORECASE)
+
+
+def fetch_asb(source: dict, user_agent: str, now: datetime) -> list[Item]:
+    items: list[Item] = []
+    year, month = now.year, now.month
+    for _ in range(int(source.get("months_back") or 2)):
+        url = source["url_template"].format(year=year, month=month)
+        title = source["title_template"].format(year=year, month=month,
+                                                month_name=datetime(year, month, 1).strftime("%B"))
+        try:
+            status, final, body = http_get(url, user_agent, accept="text/html")
+            published = None
+            if status == 200:
+                text = html.unescape(re.sub(r"<[^>]+>", " ", body))
+                m = PUBLISHED_RE.search(text)
+                if m:
+                    published = parse_dt(m.group(1))
+            items.append(make_item(source, title, final or url, published))
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                print(f"! {source['id']}: HTTP {exc.code} for {url}", file=sys.stderr)
+        except Exception as exc:  # noqa: BLE001
+            print(f"! {source['id']}: {exc}", file=sys.stderr)
+        month -= 1
+        if month == 0:
+            month, year = 12, year - 1
+    return items
+
+
+def collect_items(config: dict, now: datetime, cache_dir: Path | None = None, offline: bool = False
+                  ) -> tuple[list[Item], list[dict]]:
+    ua = config["user_agent"]
+    items: list[Item] = []
+    health: list[dict] = []
+    for source in config.get("sources") or []:
+        if not source.get("enabled"):
+            continue
+        kind = source.get("type") or "rss"
+        try:
+            got = fetch_asb(source, ua, now) if kind == "asb_poll" else fetch_rss(source, ua, cache_dir, offline)
+            dated = [i.published for i in got if i.published]
+            newest = max(dated) if dated else None
+            stale_h = float(source.get("stale_hours") or config.get("feed_stale_hours") or 72)
+            status = "ok" if got else "empty"
+            if newest and (now - newest) > timedelta(hours=stale_h) and kind != "asb_poll":
+                status = f"stale (newest {fmt(newest)})"
+            health.append({"id": source["id"], "status": status, "items": len(got), "newest": newest})
+            items.extend(got)
+        except Exception as exc:  # noqa: BLE001
+            health.append({"id": source["id"], "status": f"FAILED: {str(exc)[:120]}", "items": 0, "newest": None})
+    return items, health
+
+
+# --------------------------------------------------------------------------
+# Classification: relevance, penalties, bonuses, primary links
+# --------------------------------------------------------------------------
+
+
+# Competing assistants mentioned alongside Gemini: the story is platform
+# competition, not a Gemini/AI-feature announcement.
+AI_FEATURE_COMPETITORS = re.compile(
+    r"\b(chatgpt|chat gpt|openai|claude|anthropic|copilot|apple intelligence|"
+    r"siri|alexa|grok|meta ai)\b",
+    re.I,
+)
+
+# "leak" is a hard rumor signal except in software/security "memory/data leak".
+RUMOR_LEAK_WORD = re.compile(r"\bleak(?:s|ed|er)?\b", re.I)
+RUMOR_LEAK_FALSE_POSITIVE = re.compile(
+    r"\b(?:memory|data|security|oil|gas)\s+leak(?:s|ed)?\b",
+    re.I,
+)
+# Soft hedges (could soon, reportedly, is working on) still require every
+# title to be rumor-framed. Hard leak terms apply if any title matches, so a
+# second outlet writing the same leak without the word "leak" does not drop
+# the -2.5.
+HARD_RUMOR_HIT = re.compile(
+    r"\b(?:leak(?:s|ed|er)?|rumou?r(?:ed|s)?|allegedly|unconfirmed|"
+    r"(?:apk ?)?teardown|renders?|prototype)\b",
+    re.I,
+)
+
+
+# "could debut", "may finally debut", "might also debut". A hedged debut is a
+# rumor, not an announcement, so it must not earn the +1 "debut" keyword bonus
+# (Sleeper 2026-12-09: "Galaxy S27 series could debut ..." got +1). Up to two
+# plain words may sit between the hedge and "debut". Letters only, so "May 20
+# debut" (the month) does not match. config.yaml scoring.penalties.rumor
+# carries the same pattern; a unit test keeps the two identical.
+HEDGED_DEBUT_PATTERN = (
+    r"\b(?:could|may|might)(?:\s+(?!(?:will|to|be|not|have|has)\b)[a-z-]+){0,2}\s+debuts?\b"
+)
+HEDGED_DEBUT_RE = re.compile(HEDGED_DEBUT_PATTERN, re.I)
+
+
+def _hedged_debut(title: str, match: re.Match) -> bool:
+    """True when this "debut" keyword hit is the tail of a could/may/might hedge."""
+    if not re.fullmatch(r"debuts?", match.group(0), re.I):
+        return False
+    return any(h.end() == match.end() for h in HEDGED_DEBUT_RE.finditer(title))
+
+
+def _leak_hit_is_false_positive(title: str) -> bool:
+    """True when every leak/leaks/leaked in the title is a memory/data leak."""
+    leaks = list(RUMOR_LEAK_WORD.finditer(title))
+    if not leaks:
+        return False
+    fps = [m.span() for m in RUMOR_LEAK_FALSE_POSITIVE.finditer(title)]
+    return all(any(s <= m.start() and m.end() <= e for s, e in fps) for m in leaks)
+
+
+class Classifier:
+    def __init__(self, config: dict) -> None:
+        sc = config["scoring"]
+        self.penalty_res = {k: [re.compile(p, re.I) for p in v["patterns"]] for k, v in sc["penalties"].items()}
+        self.penalty_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
+        self.bonus_res = [re.compile(p, re.I) for p in sc["keyword_bonus"]["patterns"]]
+        include = (config.get("filters") or {}).get("include_title_or_url") or []
+        self.include = [re.compile(p, re.I) for p in include]
+        # Second tier: relevant unless an exclude pattern also matches.
+        filt = config.get("filters") or {}
+        self.include2 = [re.compile(p, re.I) for p in filt.get("include_unless_excluded") or []]
+        self.exclude2 = [re.compile(p, re.I) for p in filt.get("exclude_title_or_url") or []]
+        oem_pc = filt.get("oem_pc") or {}
+        self.oem = [re.compile(p, re.I) for p in oem_pc.get("oems") or []]
+        self.pc_terms = [re.compile(p, re.I) for p in oem_pc.get("pc_terms") or []]
+        self.pc_keep = [re.compile(p, re.I) for p in oem_pc.get("keep_if") or []]
+        self.pc_tablet = re.compile(oem_pc["tablet"], re.I) if oem_pc.get("tablet") else None
+        self.pc_model = re.compile(oem_pc["model_codes"], re.I) if oem_pc.get("model_codes") else None
+        self.primary_domains = [d.lower() for d in config.get("primary_link_domains") or []]
+        self.source_cfg = {s["id"]: s for s in config.get("sources") or []}
+
+    def classify(self, item: Item) -> None:
+        hay = item.title
+        for cat, pats in self.penalty_res.items():
+            for p in pats:
+                m = p.search(hay)
+                if m:
+                    item.flags[cat] = m.group(0)
+                    break
+        # "memory leak" / "data leak" are not product-rumor leaks.
+        if "rumor" in item.flags and RUMOR_LEAK_WORD.search(item.flags["rumor"]) and _leak_hit_is_false_positive(hay):
+            del item.flags["rumor"]
+        # Bare "Gemini" in a ChatGPT-vs-Gemini (or similar) headline is the
+        # competitor being displaced, not an AI-feature announcement.
+        # The -2 weight is unchanged; only this misfire is cleared.
+        if "ai_feature" in item.flags:
+            hit = item.flags["ai_feature"]
+            if re.search(r"\bgemini\b", hit, re.I) and AI_FEATURE_COMPETITORS.search(hay):
+                del item.flags["ai_feature"]
+        for p in self.bonus_res:
+            # First hit that is not a hedged "could debut" (that one earns no +1).
+            m = next((m for m in p.finditer(hay) if not _hedged_debut(hay, m)), None)
+            if m:
+                item.bonus[m.group(0).lower()] = p.pattern
+        src = self.source_cfg.get(item.source_id, {})
+        need = src.get("require_pattern")
+        if need and not re.search(need, f"{item.title} {item.url}", re.I):
+            item.relevant = False
+        elif item.official and not src.get("require_include", False):
+            item.relevant = True
+        else:
+            hay2 = f"{item.title} {item.url}"
+            item.relevant = any(p.search(hay2) for p in self.include) or (
+                any(p.search(hay2) for p in self.include2) and not any(p.search(hay2) for p in self.exclude2))
+        if item.relevant and self.is_oem_pc_story(item.title):
+            item.relevant = False
+        # Outbound links to primary/official pages (layer-1 matching).
+        own = urllib.parse.urlparse(item.norm_url).netloc
+        for link in item.links:
+            n = normalize_url(link)
+            host = urllib.parse.urlparse(n).netloc
+            if host == own:
+                continue
+            if any(host == d or host.endswith("." + d) for d in self.primary_domains):
+                path = urllib.parse.urlparse(n).path
+                # Skip generic pages (home, category, tag, author).
+                if path.count("/") < 2 or len(path) < 12 or re.search(r"/(tag|category|author|topics?)/", path):
+                    continue
+                item.primary_links.add(n)
+
+
+    def is_oem_pc_story(self, title: str) -> bool:
+        """True when the headline names an OEM and a PC word (laptop, notebook,
+        PC, monitor, Windows) and has no Android signal (Android, phone, tablet,
+        Chromebook, Wear OS, a phone model name). filters.oem_pc in config.yaml.
+
+        The tablet signal does not count when a laptop or PC is named first:
+        "Motorola's Pantone partnership is expanding to Lenovo laptops, tablets,
+        and desktop PCs" is a laptop/PC story."""
+        if not self.oem:
+            return False
+        text = html.unescape(title or "").replace("\u2019", "'")
+        if not any(p.search(text) for p in self.oem):
+            return False
+        pc = [m for p in self.pc_terms for m in p.finditer(text)]
+        if not pc:
+            return False
+        if any(p.search(text) for p in self.pc_keep):
+            return False
+        if self.pc_model and self.pc_model.search(text):
+            return False
+        if self.pc_tablet:
+            first_pc = min(m.start() for m in pc)
+            tablets = [m.start() for m in self.pc_tablet.finditer(text)]
+            if any(t < first_pc for t in tablets):
+                return False
+        return True
+
+
+def drop_boilerplate_links(items: list[Item], max_per_source: int = 2) -> None:
+    """A primary link repeated in many items from one source is a sidebar or footer, not a citation."""
+    per = Counter()
+    for it in items:
+        for l in it.primary_links:
+            per[(it.source_id, l)] += 1
+    for it in items:
+        it.primary_links = {l for l in it.primary_links if per[(it.source_id, l)] <= max_per_source}
+
+
+# --------------------------------------------------------------------------
+# Similarity + clustering (layered)
+# --------------------------------------------------------------------------
+
+
+class Similarity:
+    def __init__(self, corpus: Iterable[Item], cfg: dict) -> None:
+        df = Counter()
+        n = 0
+        for it in corpus:
+            n += 1
+            for t in set(it.toks):
+                df[t] += 1
+        self.n = max(n, 1)
+        self.df = df
+        self.cfg = cfg
+
+    def idf(self, tok: str) -> float:
+        return math.log((self.n + 1) / (self.df.get(tok, 0) + 1)) + 1.0
+
+    def tok_cos(self, a: Iterable[str], b: Iterable[str]) -> float:
+        va = Counter(a)
+        vb = Counter(b)
+        if not va or not vb:
+            return 0.0
+        dot = sum(self.idf(t) ** 2 * va[t] * vb[t] for t in va if t in vb)
+        na = math.sqrt(sum((self.idf(t) * c) ** 2 for t, c in va.items()))
+        nb = math.sqrt(sum((self.idf(t) * c) ** 2 for t, c in vb.items()))
+        return dot / (na * nb) if na and nb else 0.0
+
+    @staticmethod
+    def ent_jaccard(a: Item | dict, b: Item | dict) -> tuple[float, set[str]]:
+        sa, wa = (a.strong, a.weak) if isinstance(a, Item) else (set(a["strong"]), set(a["weak"]))
+        sb, wb = (b.strong, b.weak) if isinstance(b, Item) else (set(b["strong"]), set(b["weak"]))
+        # Company names alone are weak evidence: weight 0.5; strong (versioned) 2; others 1.
+        def w(e: str, strong: bool) -> float:
+            return 2.0 if strong else (0.5 if e in COMPANY_ENTITIES else 1.0)
+        # Company names are excluded: "Google" or "Samsung" alone says nothing
+        # about whether two headlines are the same story (they stay in tokens).
+        ua = {e: w(e, True) for e in sa} | {e: w(e, False) for e in wa if e not in sa and e not in COMPANY_ENTITIES}
+        ub = {e: w(e, True) for e in sb} | {e: w(e, False) for e in wb if e not in sb and e not in COMPANY_ENTITIES}
+        keys = set(ua) | set(ub)
+        if not keys:
+            return 0.0, set()
+        inter = set(ua) & set(ub)
+        num = sum(max(ua[k], ub[k]) for k in inter)
+        den = sum(max(ua.get(k, 0), ub.get(k, 0)) for k in keys)
+        shared_strong = inter & (sa | sb)
+        j = num / den
+        if not shared_strong:
+            j *= 0.5  # sharing only "Gemini" or "WhatsApp" is weak evidence
+        return j, shared_strong
+
+    def score(self, a: Item | dict, b: Item | dict) -> tuple[float, str]:
+        """Return (similarity 0..1+, reason). Item-Item results are memoised."""
+        if isinstance(a, Item) and isinstance(b, Item):
+            key = (id(a), id(b)) if id(a) < id(b) else (id(b), id(a))
+            memo = self.__dict__.setdefault("_memo", {})
+            if key not in memo:
+                memo[key] = self._score(a, b)
+            return memo[key]
+        return self._score(a, b)
+
+    def _score(self, a: Item | dict, b: Item | dict) -> tuple[float, str]:
+        c = self.cfg
+        la = a.primary_links if isinstance(a, Item) else set(a.get("primary_links") or [])
+        lb = b.primary_links if isinstance(b, Item) else set(b.get("primary_links") or [])
+        ua = a.norm_url if isinstance(a, Item) else a.get("norm_url", "")
+        ub = b.norm_url if isinstance(b, Item) else b.get("norm_url", "")
+        # Layer 1: shared primary link, or one item IS the other's primary source.
+        ta = a.toks if isinstance(a, Item) else a["toks"]
+        tb = b.toks if isinstance(b, Item) else b["toks"]
+        tc = self.tok_cos(ta, tb)
+        if (la & lb) or (ua and ua in lb) or (ub and ub in la):
+            # Articles also cite old background links; demand a little headline overlap.
+            if tc >= c["link_tok_min"]:
+                return 1.0, f"shared primary link (tok={tc:.2f})"
+        ej, shared_strong = self.ent_jaccard(a, b)
+        ea = a.evs if isinstance(a, Item) else set(a.get("evs") or [])
+        eb = b.evs if isinstance(b, Item) else set(b.get("evs") or [])
+        sim = c["w_entity"] * ej + c["w_tokens"] * tc
+        why = f"ent={ej:.2f} tok={tc:.2f}"
+        if isinstance(a, Item) and isinstance(b, Item) and (("deal" in a.flags) != ("deal" in b.flags)):
+            # A deal post and a news post about the same phone are different stories.
+            sim -= c["framing_mismatch_penalty"]
+            why += " -framing(deal vs news)"
+        if tc < c["tok_min"]:
+            return min(sim, c["threshold"] - 0.01), why + " (tok below floor)"
+        if tc >= c["tok_alone"] and not shared_strong:
+            sim = max(sim, c["threshold"])
+            why += " (headlines alone match)"
+        if shared_strong:
+            # Over-merge guard for launch days: a shared product/version alone
+            # ("One UI 9.5") is not enough. Need overlap beyond the entity words.
+            ent_words = {t for t in set(ta) | set(tb) if any(t and t in e for e in shared_strong)}
+            # Weak leftovers ("miss", "important", "part") are not evidence
+            # that two same-product headlines are the same story.
+            ra = [t for t in ta if t not in ent_words and t not in WEAK_STEMS]
+            rb = [t for t in tb if t not in ent_words and t not in WEAK_STEMS]
+            rc = self.tok_cos(ra, rb)
+            why += f" resid={rc:.2f}"
+            if ea & eb and rc >= c["event_resid_min"]:
+                sim += c["event_bonus"]
+                why += f" +event({','.join(sorted(ea & eb))})"
+            elif rc < c["resid_min"] and (tc < c["guard_tok_max"] or not (set(ra) & set(rb))):
+                # Always guard when there is no contentful residual overlap,
+                # even if product-name tokens alone inflated tok_cos.
+                sim = min(sim, c["threshold"] - 0.01)
+                why += " guard(same-product,different-story)"
+        return sim, why
+
+
+def cluster_items(items: list[Item], sim: Similarity, cfg: dict) -> list[Cluster]:
+    """Greedy, time-ordered clustering. Each item joins the existing cluster
+    whose best-matching member (within the time window) is most similar."""
+    window = timedelta(hours=float(cfg["window_hours"]))
+    link_window = timedelta(hours=float(cfg.get("link_window_hours") or cfg["window_hours"]))
+    thr = float(cfg["threshold"])
+    clusters: list[Cluster] = []
+    for it in sorted(items, key=lambda i: i.published):
+        # Exact URL duplicates (same article in two feeds of one outlet) always join.
+        best, best_s, best_why = None, 0.0, ""
+        for cl in clusters:
+            if it.norm_url in cl.all_urls:
+                best, best_s, best_why = cl, 9.9, "same url"
+                break
+            for m in cl.items:
+                gap = abs(it.published - m.published)
+                if gap > window:
+                    # Layer 1 (shared primary/official link) may reach further back:
+                    # coverage of an official post often lands the next day.
+                    if gap > link_window or not (it.primary_links & m.primary_links or it.norm_url in m.primary_links
+                                                 or m.norm_url in it.primary_links):
+                        continue
+                    s, why = sim.score(it, m)
+                    if not why.startswith("shared primary"):
+                        continue
+                else:
+                    s, why = sim.score(it, m)
+                if s > best_s:
+                    best, best_s, best_why = cl, s, why
+        if best is not None and best_s >= thr:
+            best.items.append(it)
+            it.flags.setdefault("_joined", f"{best_s:.2f} {best_why}")
+        else:
+            clusters.append(Cluster(items=[it]))
+    for n, cl in enumerate(clusters):
+        cl.cid = f"c{n:03d}"
+    if clu_enabled(cfg):
+        return merge_lead_noun_clusters(clusters, window, sim)
+    return clusters
+
+
+def clu_enabled(cfg: dict) -> bool:
+    return bool(cfg.get("lead_merge", True))
+
+
+# Lead-entity merge ------------------------------------------------------
+#
+# Pairwise similarity can split one story when some outlets describe a
+# capability ("calls and texts") and others the competitor ("Gemini"). This
+# pass re-joins greedy clusters, but only on strong evidence. It is
+# deliberately conservative: a wrong merge turns unrelated stories into a
+# BIG post, which is worse than a split story that misses the floor.
+
+# A lead must be a specific app/product. Companies, product lines, OS skins,
+# regulators and umbrella terms are never leads (Samsung, Apple, Google,
+# Android Auto, Galaxy*, Pixel*, One UI, ...).
+LEAD_PRODUCT_LINE_RE = re.compile(
+    r"^(galaxy|pixel|android|wear os|one ui|coloros|hyperos|oxygenos|magic os|chromeos|chromebook|googlebook|"
+    r"gemini|feature drop|material|security|eu$|dma$|doj$|antitrust$|fcc$)"
+)
+# Filler words that never identify a story, even though they are not in
+# GENERIC_STEMS. "android" and "gemini" are deliberately NOT excluded from
+# key nouns: "ChatGPT for Android" and "ChatGPT vs Gemini" share exactly those.
+_NOUN_FILLER = (
+    "work", "works", "working", "used", "using", "this", "that", "with", "from", "have", "make", "makes",
+    "more", "most", "into", "your", "yours", "will", "just", "than", "then", "they", "them", "what",
+    "about", "after", "before", "could", "would", "should", "still", "every", "other", "another",
+    "report", "reports", "reportedly", "says", "said", "get", "gets", "adds", "added", "bring", "brings",
+    "support", "supports", "app", "apps", "update", "updates", "feature", "features", "user", "users",
+    "phone", "phones", "device", "devices", "mobile", "version", "release", "released", "news",
+    "price", "prices", "deal", "deals", "black", "friday", "best", "better", "good", "great",
+)
+NOUN_STOP = (GENERIC_STEMS - {stem("android"), stem("gemini")}) | frozenset(stem(w) for w in _NOUN_FILLER)
+MERGE_BLOCK_FLAGS = frozenset({"deal", "opinion", "listicle", "sponsored", "howto", "roundup"})
+MIN_SHARED_NOUNS = 2
+MIN_NOUN_LEN = 4
+
+
+def lead_allowed(ent: str) -> bool:
+    return bool(ent) and ent not in COMPANY_ENTITIES and not LEAD_PRODUCT_LINE_RE.match(ent)
+
+
+def title_lead_entity(title: str) -> str | None:
+    """The headline's specific lead product/app, or None.
+
+    The lead is the first named non-company entity. If that entity is a
+    product line / OS skin / umbrella term (Android Auto, One UI, Galaxy AI,
+    Gemini, ...), there is no lead and the headline never takes part in the
+    merge: a title that starts with a product line is too generic to anchor on.
+    """
+    text = html.unescape(title or "").replace("\u2019", "'").replace("\u2018", "'")
+    for m in NAMED_RE.finditer(text):
+        ent = norm_entity(m.group(1))
+        if ent in COMPANY_ENTITIES:
+            continue
+        return ent if lead_allowed(ent) else None
+    return None
+
+
+def _lead_forms(lead: str) -> set[str]:
+    compact = re.sub(r"[^a-z0-9]", "", lead.lower())
+    forms = {lead, compact, stem(compact)}
+    for tok in re.findall(r"[a-z0-9]+", lead.lower()):
+        forms.add(tok)
+        forms.add(stem(tok))
+    return forms
+
+
+def item_key_nouns(item: Item, lead: str | None) -> set[str]:
+    """Stemmed nouns that can identify a story, for the merge pass.
+
+    Never counts the lead or its compacted/stemmed form, filler and generic
+    Android-news words, versions/numbers, or anything shorter than
+    MIN_NOUN_LEN characters.
+    """
+    forms = _lead_forms(lead) if lead else set()
+    out = set()
+    for tok in item.toks:
+        if tok in NOUN_STOP or tok in forms or len(tok) < MIN_NOUN_LEN:
+            continue
+        if any(ch.isdigit() for ch in tok) or VERSION_RE.match(tok):
+            continue
+        if lead and (tok.startswith(re.sub(r"[^a-z0-9]", "", lead)) and len(tok) <= len(lead) + 3):
+            continue
+        out.add(tok)
+    return out
+
+
+def _model_codes(item: Item) -> set[str]:
+    """Model/version identities (galaxyzfold8, s25, pixel10, coloros17)."""
+    return {e for e in item.strong if any(ch.isdigit() for ch in e)}
+
+
+def _median_blocked(items: list[Item]) -> bool:
+    """True when the cluster's median framing is deal/opinion/listicle/etc.
+
+    Mirrors score_cluster: sort by how many blocking flags each item has and
+    take the median (lower median on ties).
+    """
+    def n_block(i: Item) -> int:
+        return sum(1 for k in i.flags if k in MERGE_BLOCK_FLAGS)
+    ordered = sorted(items, key=n_block, reverse=True)
+    return n_block(ordered[(len(ordered) - 1) // 2]) > 0
+
+
+def _pair_merge_why(a: Item, b: Item, window: timedelta, sim: Any) -> str | None:
+    if not a.published or not b.published or abs(a.published - b.published) > window:
+        return None
+    la, lb = title_lead_entity(a.title), title_lead_entity(b.title)
+    if not la or la != lb:
+        return None
+    shared = item_key_nouns(a, la) & item_key_nouns(b, lb)
+    if len(shared) < MIN_SHARED_NOUNS:
+        return None
+    ma, mb = _model_codes(a), _model_codes(b)
+    if ma and mb and not (ma & mb):
+        return None  # different model numbers (Fold 6 vs Fold 8)
+    if sim is not None:
+        _, why = sim.score(a, b)
+        if "guard(" in why:
+            return None  # same-product, different-story guard
+    return f"lead={la}; shared={','.join(sorted(shared))}"
+
+
+def merge_lead_noun_clusters(clusters: list[Cluster], window: timedelta, sim: Any = None) -> list[Cluster]:
+    """Union greedy clusters that are the same story by lead + key nouns.
+
+    A pair of headlines (one per cluster) must share a specific lead
+    product/app and 2+ key nouns of 4+ characters, sit inside the clustering
+    window, not span different model numbers, and respect the same-product
+    guard. Neither cluster may have a deal/opinion/listicle/... median
+    framing. Merged clusters keep `parts` so score_cluster can refuse BIG on
+    merge-derived outlets alone.
+    """
+    if len(clusters) < 2:
+        return clusters
+    blocked = [_median_blocked(cl.items) for cl in clusters]
+    parent = list(range(len(clusters)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    whys: dict[int, list[str]] = {}
+    for i in range(len(clusters)):
+        if blocked[i]:
+            continue
+        for j in range(i + 1, len(clusters)):
+            if blocked[j]:
+                continue
+            why = None
+            for ia in clusters[i].items:
+                for ib in clusters[j].items:
+                    why = _pair_merge_why(ia, ib, window, sim)
+                    if why:
+                        break
+                if why:
+                    break
+            if not why:
+                continue
+            a, b = find(i), find(j)
+            if a != b:
+                parent[b] = a
+            whys.setdefault(find(i), []).append(why)
+
+    groups: dict[int, list[int]] = {}
+    for i in range(len(clusters)):
+        groups.setdefault(find(i), []).append(i)
+    # whys were keyed by an intermediate root; gather per final root
+    final_whys: dict[int, list[str]] = {}
+    for root_key, ws in whys.items():
+        final_whys.setdefault(find(root_key), []).extend(ws)
+    out: list[Cluster] = []
+    for root, idxs in groups.items():
+        if len(idxs) == 1:
+            out.append(clusters[idxs[0]])
+            continue
+        items = [it for i in idxs for it in clusters[i].items]
+        items.sort(key=lambda it: it.published or datetime.min.replace(tzinfo=timezone.utc))
+        cl = Cluster(items=items)
+        cl.parts = [list(clusters[i].items) for i in idxs]
+        cl.merge_why = f"merged {len(idxs)} clusters: " + " | ".join(dict.fromkeys(final_whys.get(root, [])))
+        out.append(cl)
+    out.sort(key=lambda cl: cl.first_published)
+    for n, cl in enumerate(out):
+        cl.cid = f"c{n:03d}"
+    return out
+
+
+# --------------------------------------------------------------------------
+# Scoring
+# --------------------------------------------------------------------------
+
+
+def score_cluster(cl: Cluster, cfg: dict, now: datetime, *, apply_solo: bool = True) -> None:
+    sc = cfg["scoring"]
+    pen_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
+    outlets = sorted({i.outlet for i in cl.items if not i.official})
+    cl.outlets = outlets
+    cl.official = any(i.official for i in cl.items)
+    parts: list[str] = []
+    s = float(sc["per_outlet"]) * len(outlets)
+    parts.append(f"{len(outlets)} outlet(s) x{sc['per_outlet']}")
+    if cl.official:
+        s += float(sc["official_bonus"])
+        parts.append(f"official +{sc['official_bonus']}")
+    kws = {}
+    for i in cl.items:
+        kws.update(i.bonus)
+    if kws:
+        kb = min(len(kws) * float(sc["keyword_bonus"]["points_each"]), float(sc["keyword_bonus"]["max"]))
+        s += kb
+        parts.append(f"keywords {sorted(kws)[:3]} +{kb:g}")
+    # Deal, listicle, opinion, and the other framing flags come from the median
+    # item. One outlet calling a story a deal does not make it a deal.
+    def item_pen(i: Item) -> float:
+        return sum(pen_pts[k] for k in i.flags if not k.startswith("_"))
+    # Use the MEDIAN item's framing (lower median on ties, i.e. the kinder
+    # one): one outlet calling a story a "deal" does not make it a deal, and
+    # one news item wrongly merged into a deals cluster does not clean it.
+    # Privacy applies when ANY title matches (a "Privacy" headline counts).
+    # Rumor applies only when EVERY title is rumor-framed. One outlet reporting
+    # the story as fact drops the -2.5 even if another says "Could Soon".
+    eligible = sorted([i for i in cl.items if i.relevant] or cl.items, key=item_pen, reverse=True)
+    best = eligible[(len(eligible) - 1) // 2]
+    flags = {k: v for k, v in best.flags.items() if not k.startswith("_") and k in pen_pts}
+    all_rumor = bool(cl.items) and all("rumor" in i.flags for i in cl.items)
+    hard_rumor_item = next(
+        (i for i in cl.items if "rumor" in i.flags and HARD_RUMOR_HIT.search(i.flags["rumor"])),
+        None,
+    )
+    # Soft hedges still need every title. A hard leak term on any title keeps
+    # the penalty even if a second outlet omits the word "leak".
+    if hard_rumor_item:
+        if "rumor" not in flags:
+            flags["rumor"] = hard_rumor_item.flags["rumor"]
+    elif not all_rumor:
+        flags.pop("rumor", None)
+    elif "rumor" not in flags:
+        for i in cl.items:
+            if "rumor" in i.flags:
+                flags["rumor"] = i.flags["rumor"]
+                break
+    if "privacy" not in flags:
+        for i in cl.items:
+            if "privacy" in i.flags:
+                flags["privacy"] = i.flags["privacy"]
+                break
+    # AI-feature fluff: any title, after the ChatGPT-vs-Gemini item-level skip.
+    if "ai_feature" not in flags:
+        for i in cl.items:
+            if "ai_feature" in i.flags:
+                flags["ai_feature"] = i.flags["ai_feature"]
+                break
+    pen = sum(pen_pts[k] for k in flags)
+    rumor = "rumor" in flags
+    if rumor:
+        # Single-source rumor is penalised harder than a widely reported one.
+        extra = float(sc["rumor_single_source_extra"]) if len(outlets) <= 1 else 0.0
+        pen += extra
+    if pen:
+        s += pen
+        parts.append("penalties " + ", ".join(f"{k}('{v}')" for k, v in flags.items()) + f" {pen:+g}")
+    cl.score = round(s, 2)
+    cl.breakdown = parts
+    cl.flags = flags
+    # A cluster built by the lead-entity merge cannot be BIG on merge-derived
+    # outlets alone: one of its parts must already have 2+ outlets, or reach
+    # the BIG score without the merge.
+    merge_ok = True
+    if cl.parts:
+        merge_ok = False
+        for part in cl.parts:
+            sub = Cluster(items=list(part))
+            score_cluster(sub, cfg, now, apply_solo=False)
+            if len(sub.outlets) >= 2 or sub.score >= float(sc["big_score"]):
+                merge_ok = True
+                break
+    cl.big = (
+        merge_ok
+        and len(outlets) + (1 if cl.official and sc.get("official_counts_as_outlet") else 0) >= int(sc["big_min_outlets"])
+        and cl.score >= float(sc["big_score"])
+        and not (rumor and not sc.get("rumor_can_be_big", False))
+        and not any(k in flags for k in sc.get("never_big", []))
+    )
+    if apply_solo:
+        apply_solo_outlet_penalty(cl, cfg)
+
+
+def apply_solo_outlet_penalty(cl: Cluster, cfg: dict) -> None:
+    """Ordinary (non-BIG) clusters whose only news outlet is in
+    scoring.solo_outlet_penalty.outlets lose those points. A second
+    independent outlet, or a BIG cluster, is exempt. Official sources are
+    not outlets (official_counts_as_outlet is false), so official + GSMArena
+    still counts as gsmarena-only. Applied after cl.big is set, and not
+    during the lead-merge recursion, so merge_ok still sees the unpenalized
+    part scores."""
+    if cl.big:
+        return
+    rule = (cfg.get("scoring") or {}).get("solo_outlet_penalty") or {}
+    pts = float(rule.get("points") or 0)
+    named = {str(o) for o in (rule.get("outlets") or [])}
+    if not pts or not named:
+        return
+    if len(cl.outlets) == 1 and cl.outlets[0] in named:
+        cl.score = round(cl.score + pts, 2)
+        cl.breakdown.append(f"solo_{cl.outlets[0]} {pts:+g}")
+
+
+def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str) -> None:
+    """Choose the link to post: official item > cited primary source (if its
+    page title can be read) > earliest clean item from a good outlet."""
+    sc = cfg["scoring"]
+    pen_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
+    postable = [i for i in cl.items if i.role == "post" and i.relevant]
+    cited = Counter(l for i in cl.items for l in i.primary_links)
+    min_cites = int(cfg.get("primary_min_citations") or 2)
+    # Official candidates: official items in the cluster, plus official-feed
+    # posts that cluster members link to. Most-cited wins, then earliest.
+    offi = {i.norm_url: i for i in postable if i.official}
+    for l in cited:
+        if l in OFFICIAL_INDEX:
+            offi.setdefault(l, OFFICIAL_INDEX[l])
+    if offi:
+        cl.rep = min(offi.values(), key=lambda i: (-cited.get(i.norm_url, 0), i.published))
+        cl.post_url, cl.post_title = cl.rep.url, cl.rep.title
+        return
+    if resolve_primary and cited:
+        link, n = cited.most_common(1)[0]
+        if n >= min_cites:
+            title = fetch_page_title(link, ua)
+            if title:
+                cl.rep = None
+                cl.post_url, cl.post_title = link, title
+                return
+    if not postable:
+        cl.rep = None
+        return
+    # Among clean items from preferred outlets, take the most "central"
+    # headline (most similar to the rest of the cluster: the typical framing,
+    # not a preview or a side-angle), then the earliest.
+    sim = SIM_REF[0] if SIM_REF else None
+    def central(i: Item) -> float:
+        if not sim or len(cl.items) < 3:
+            return 0.0
+        return round(sum(sim.score(i, o)[0] for o in cl.items if o is not i) / (len(cl.items) - 1), 1)
+    def key(i: Item) -> tuple:
+        pen = sum(pen_pts[k] for k in i.flags if not k.startswith("_"))
+        return (pen < 0, -min(i.priority, 2), -central(i), i.published)
+    cl.rep = min(postable, key=key)
+    cl.post_url, cl.post_title = cl.rep.url, cl.rep.title
+
+
+_TITLE_CACHE: dict[str, str | None] = {}
+OFFICIAL_INDEX: dict[str, Item] = {}  # norm_url -> item from an official feed (any age)
+SIM_REF: list = []  # the current Similarity, for representative choice
+
+
+def fetch_page_title(url: str, ua: str) -> str | None:
+    if url in _TITLE_CACHE:
+        return _TITLE_CACHE[url]
+    title = None
+    try:
+        _, _, body = http_get(url, ua, accept="text/html", timeout=8)
+        m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', body, re.I) or \
+            re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title', body, re.I) or \
+            re.search(r"<title[^>]*>([^<]+)</title>", body, re.I)
+        if m:
+            title = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()
+            title = re.sub(r"\s+[|\-–]\s+(Google|Samsung|Android Developers|The Keyword|Samsung Global Newsroom).*$", "", title)
+    except Exception:  # noqa: BLE001
+        title = None
+    _TITLE_CACHE[url] = title
+    return title
+
+
+# --------------------------------------------------------------------------
+# Lemmy
+# --------------------------------------------------------------------------
+
+
+class Lemmy:
+    def __init__(self, api_base: str, user_agent: str) -> None:
+        self.api_base = api_base.rstrip("/")
+        self.user_agent = user_agent
+        self._jwt: str | None = None
+
+    def _request(self, method: str, path: str, params: dict | None = None, body: dict | None = None) -> Any:
+        url = self.api_base + path
+        if params:
+            url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+        headers = {"User-Agent": self.user_agent, "Accept": "application/json"}
+        if self._jwt:
+            headers["Authorization"] = f"Bearer {self._jwt}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode(errors="replace")[:200]
+            raise RuntimeError(f"Lemmy {method} {path} failed: HTTP {exc.code} {detail}") from exc
+
+    def login(self, username: str, password: str) -> None:
+        data = self._request("POST", "/user/login", body={"username_or_email": username, "password": password})
+        if not data.get("jwt"):
+            raise RuntimeError("Login did not return a token")
+        self._jwt = data["jwt"]
+
+    def community_id(self, name: str) -> int:
+        return int(self._request("GET", "/community", params={"name": name})["community_view"]["community"]["id"])
+
+    def recent_posts(self, community: str, hours: float, max_pages: int = 4) -> list[dict]:
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+        out: list[dict] = []
+        for page in range(1, max_pages + 1):
+            data = self._request("GET", "/post/list", params={
+                "community_name": community, "sort": "New", "type_": "All", "limit": 50, "page": page})
+            posts = data.get("posts") or []
+            for e in posts:
+                p = e.get("post") or {}
+                pub = parse_dt(p.get("published"))
+                if p.get("featured_community") or p.get("featured_local"):
+                    continue  # pinned posts are old; ignore for time cutoff
+                if pub and pub < cutoff:
+                    return out
+                out.append(e)
+            if len(posts) < 50:
+                break
+        return out
+
+    def create_post(self, community_id: int, title: str, url: str) -> dict:
+        return self._request("POST", "/post", body={"name": title[:200], "url": url,
+                                                    "community_id": community_id, "nsfw": False})
+
+
+def lemmy_post_records(posts: list[dict]) -> list[dict]:
+    recs = []
+    for e in posts:
+        p = e.get("post") or {}
+        if p.get("removed") or p.get("deleted"):
+            continue
+        title = p.get("name") or ""
+        it_strong, it_weak = entities(title)
+        recs.append({
+            "id": p.get("id"),
+            "title": title,
+            "norm_url": normalize_url(p.get("url") or ""),
+            "toks": tokens(title),
+            "strong": sorted(it_strong),
+            "weak": sorted(it_weak),
+            "evs": sorted(events(title)),
+            "primary_links": [],
+            "when": (parse_dt(p.get("published")) or datetime.now(timezone.utc)).isoformat(),
+            "by": (e.get("creator") or {}).get("name") or "?",
+        })
+    return recs
+
+
+# --------------------------------------------------------------------------
+# State
+# --------------------------------------------------------------------------
+
+
+def load_state(path: Path) -> dict:
+    if path.exists():
+        return json.loads(path.read_text())
+    return {"version": 2, "posted": [], "first_seen": {}}
+
+
+def save_state(path: Path, state: dict) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, indent=1, sort_keys=True) + "\n")
+    os.chmod(tmp, 0o600)
+    tmp.replace(path)
+
+
+def prune_state(state: dict, now: datetime, hours: float) -> None:
+    cutoff = now - timedelta(hours=hours)
+    state["posted"] = [p for p in state.get("posted", []) if parse_dt(p["posted_at"]) >= cutoff]
+    fs = state.get("first_seen", {})
+    state["first_seen"] = {k: v for k, v in fs.items() if parse_dt(v) >= now - timedelta(hours=72)}
+
+
+def record_from_cluster(cl: Cluster, now: datetime) -> dict:
+    rep_strong, rep_weak = entities(cl.post_title)
+    return {
+        "title": cl.post_title,
+        "url": cl.post_url,
+        "norm_url": normalize_url(cl.post_url),
+        "cluster_urls": sorted(cl.all_urls),
+        "toks": tokens(cl.post_title),
+        "strong": sorted(rep_strong | set().union(*(i.strong for i in cl.items))),
+        "weak": sorted(rep_weak),
+        "evs": sorted(events(cl.post_title)),
+        "primary_links": sorted(set().union(*(i.primary_links for i in cl.items))),
+        "score": cl.score,
+        "big": cl.big,
+        "outlets": cl.outlets,
+        "posted_at": now.isoformat(),
+        "when": now.isoformat(),
+        "by": "AndroidNews(v2)",
+        "source": "v2",
+    }
+
+
+def counts_for_cap(p: dict) -> bool:
+    """Only posts made by v2 count toward the rolling cap. v1-era posts stay in
+    state for URL/story dedupe. Untagged records: v2 wrote by='AndroidNews(v2)'."""
+    src = p.get("source") or ("v2" if p.get("by") == "AndroidNews(v2)" else "v1")
+    return src == "v2"
+
+
+# --------------------------------------------------------------------------
+# The decision engine (one poll)
+# --------------------------------------------------------------------------
+
+
+# Event classes that say *what happened*, grouped so wording variants of one
+# event match ("announces" and "launches" are the same launch day). "leak" is
+# deliberately absent: it is how outlets frame any pre-launch rumour, so two
+# leaks about one phone (Privacy Display vs. prices) share it without being
+# the same story.
+FOLLOWUP_EVENT_FAMILIES = {
+    "price": "price",
+    "release": "launch",
+    "announce": "launch",
+    "kill": "kill",
+    "legal": "legal",
+    "security": "security",
+}
+
+
+def event_families(title: str) -> set[str]:
+    return {FOLLOWUP_EVENT_FAMILIES[e] for e in events(title) if e in FOLLOWUP_EVENT_FAMILIES}
+
+
+def cluster_event_families(cl: Cluster) -> set[str]:
+    """Event families carried by at least a third of the cluster's headlines
+    (and at least one), plus the chosen post title's. One stray "price" word
+    in a big cluster does not count; a price-leak cluster does."""
+    titles = [i.title for i in cl.items]
+    if not titles:
+        return set()
+    need = max(1, math.ceil(len(titles) / 3))
+    counts = Counter(f for t in titles for f in event_families(t))
+    fams = {f for f, n in counts.items() if n >= need}
+    if cl.post_title:
+        fams |= event_families(cl.post_title)
+    return fams
+
+
+def is_event_followup(cl_fams: set[str], record: dict) -> bool:
+    """True when the cluster reports a new event (price, launch, kill, legal,
+    security) that the earlier post did not, they share no event family, and
+    the earlier post was itself an event or a leak. A plain earlier headline
+    ("Introducing Gemini 4 Live") stays a duplicate of its "rolls out"
+    coverage. Only the similarity layer honours this: same URL, title
+    Jaccard and rare stems still dedupe a follow-up that repeats the old
+    story's own words."""
+    rec_title = record.get("title") or ""
+    rec_evs = events(rec_title) | set(record.get("evs") or [])
+    rec_fams = {FOLLOWUP_EVENT_FAMILIES[e] for e in rec_evs if e in FOLLOWUP_EVENT_FAMILIES}
+    if not rec_fams and "leak" not in rec_evs:
+        return False
+    return bool(cl_fams - rec_fams) and not (cl_fams & rec_fams)
+
+
+def dedupe_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, label: str) -> str | None:
+    urls = cl.all_urls
+    for r in records:
+        rurls = set(r.get("cluster_urls") or []) | {r.get("norm_url")}
+        if urls & rurls:
+            return f"duplicate url ({label}: '{r['title'][:70]}' by {r['by']} {fmt(parse_dt(r['when']))})"
+    titles = _cluster_titles(cl)
+    for r in records:
+        shared = _rare_stem_hit(titles, r.get("title") or "")
+        if shared:
+            shown = ", ".join(sorted(shared))
+            return (f"same story ({label}: '{r['title'][:70]}' by {r['by']}, "
+                    f"rare stems {shown})")
+    cl_fams = cluster_event_families(cl)
+    for r in records:
+        if is_event_followup(cl_fams, r):
+            continue
+        for it in cl.items:
+            s, why = sim.score(it, r)
+            if s >= thr:
+                return f"same story ({label}: '{r['title'][:70]}' by {r['by']}, sim {s:.2f} {why})"
+    return None
+
+
+def url_key(url: str) -> str:
+    """host+path only (www./m. dropped, host lowercased, trailing slash dropped,
+    query and fragment ignored), for the !android already-posted check."""
+    n = urllib.parse.urlparse(normalize_url(url or ""))
+    return f"{n.netloc}{n.path}" if n.netloc else ""
+
+
+def norm_title(title: str) -> set[str]:
+    t = html.unescape(title or "").lower()
+    t = re.sub(r"\s+[-|–—]\s+[^-|–—]{2,40}$", "", t)  # trailing " - Outlet"
+    return set(re.findall(r"[a-z0-9]+", t.replace("’", "").replace("'", "")))
+
+
+def title_jaccard(a: str, b: str) -> float:
+    sa, sb = norm_title(a), norm_title(b)
+    return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
+
+
+def rare_stems(title: str) -> set[str]:
+    """Stemmed headline words that can identify a story.
+
+    Stopwords are already gone (tokens()). Generic Android-news words,
+    company / product-line words, and weak leftovers (important, missing,
+    part, support) are removed too, so two Galaxy Ultra headlines do not
+    match on galaxy+ultra alone, and two Pixel 11 headlines do not match
+    on 11+important or 11+support. Hardware nouns (camera, display, screen)
+    stay in this set; rare_stem_overlap decides whether they are enough.
+    A distinctive word plus a number (11+hilight) can still match.
+    """
+    return {t for t in tokens(title) if t not in GENERIC_STEMS and t not in WEAK_STEMS}
+
+
+LEAD_WINDOW = 3          # rare stems that count as a headline's lead subject
+MIN_STEM_MATCH = 3       # a match on exactly this many shared stems needs a shared lead
+
+
+def lead_stems(title: str) -> list[str]:
+    """The first few rare stems of a headline, in order: its lead subject
+    ("Nano Banana 3" in "Google launches Nano Banana 3 with ...",
+    "Notebook" in "Gemini Notebook can now ... with Nano Banana 3")."""
+    out: list[str] = []
+    for t in tokens(title):
+        if t in GENERIC_STEMS or t in WEAK_STEMS:
+            continue
+        out.append(t)
+        if len(out) == LEAD_WINDOW:
+            break
+    return out
+
+
+def rare_stem_overlap(a: str, b: str) -> set[str]:
+    """Shared rare stems when the titles are the same story, else empty.
+
+    Match on 3+ rare stems, or on 2+ when at least one distinctive
+    (non-hardware, non-numeric) stem is 5+ characters (developer+address,
+    privat+cloud, trad+secret, 11+hilight). Weak leftovers have already
+    been stripped, so 11+important does not match. A number plus a generic
+    hardware word (18+camera) is not enough on its own, but is allowed when
+    the titles share a brand family, so two Xiaomi 18 camera stories still
+    match. Disjoint brand families (Xiaomi vs iPhone/Oppo) never match.
+    """
+    if title_brand_conflict(a, b):
+        return set()
+    shared = rare_stems(a) & rare_stems(b)
+    if not shared:
+        return set()
+    # The bare 3-stem match is the weakest evidence: no 5+ character word is
+    # required. It holds only when the shared words lead BOTH headlines. A
+    # product name leading one headline and tacked on as a feature in the
+    # other ("Google launches Nano Banana 3" vs "Gemini Notebook can now turn
+    # notes into comics with Nano Banana 3") is a different story, because
+    # the lead subjects differ. Sleeper 2026-12-09. Two-stem matches (which
+    # already need a 5+ character word) and 4+ stem matches are unchanged.
+    if len(shared) == MIN_STEM_MATCH and not (
+            shared & set(lead_stems(a)) and shared & set(lead_stems(b))):
+        return set()
+    distinctive = {s for s in shared if s not in HARDWARE_STEMS and not _number_stem(s)}
+    if len(shared) >= 3 or (len(shared) >= 2 and any(len(s) >= 5 for s in distinctive)):
+        return shared
+    # Number + hardware (or two hardware words) with a 5+ character stem
+    # is only a match when both headlines name the same brand family.
+    if (len(shared) >= 2 and any(len(s) >= 5 for s in shared)
+            and title_brand_families(a) & title_brand_families(b)):
+        return shared
+    return set()
+
+
+def _cluster_titles(cl: Cluster) -> list[str]:
+    titles = [i.title for i in cl.items]
+    if cl.post_title:
+        titles.append(cl.post_title)
+    return titles
+
+
+def _rare_stem_hit(titles: list[str], other: str) -> set[str]:
+    if not other:
+        return set()
+    for title in titles:
+        shared = rare_stem_overlap(title, other)
+        if shared:
+            return shared
+    return set()
+
+
+def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, title_thr: float) -> str | None:
+    """Skip if any !android post (by anyone, last 48h, human or bot) links to
+    one of the cluster's URLs, or its headline matches (normalized-title
+    Jaccard, shared rare stems, or the clustering similarity at the stricter
+    dedupe threshold)."""
+    keys = {url_key(u) for u in cl.all_urls} - {""}
+    for r in records:
+        if url_key(r.get("norm_url") or "") in keys:
+            return f"already in !android (post {r.get('id')}): same link, '{r['title'][:70]}' by {r['by']}"
+    titles = _cluster_titles(cl)
+    for r in records:
+        for t in titles:
+            j = title_jaccard(t, r["title"])
+            if j >= title_thr:
+                return f"already in !android (post {r.get('id')}): title match J={j:.2f}, '{r['title'][:70]}' by {r['by']}"
+    for r in records:
+        shared = _rare_stem_hit(titles, r.get("title") or "")
+        if shared:
+            shown = ", ".join(sorted(shared))
+            return (f"already in !android (post {r.get('id')}): rare stems {shown}, "
+                    f"'{r['title'][:70]}' by {r['by']}")
+    cl_fams = cluster_event_families(cl)
+    for r in records:
+        if is_event_followup(cl_fams, r):
+            continue
+        for it in cl.items:
+            s, why = sim.score(it, r)
+            if s >= thr:
+                return f"already in !android (post {r.get('id')}): same story sim {s:.2f} {why}, '{r['title'][:70]}' by {r['by']}"
+    return None
+
+
+def stale_source_hit(cl: Cluster, records: list[dict], now: datetime, window: timedelta) -> str | None:
+    """Skip when the link we are about to post is a source one of our own posts
+    already covered, but that post has left the dedupe window.
+
+    The normal checks only see the last `dedupe_hours`. A cluster can still be
+    published today yet point at an official page from days ago: the chosen
+    link comes from OFFICIAL_INDEX or a cited primary page (any age), not from
+    the cluster's own items. 2026-12-07: AndroidHeadlines + Android Central
+    articles about Android 18 Beta 1 cited the developer.android.com post, the
+    link was picked, and we reposted the story our 12-04 post (67 h earlier)
+    had already covered. The retained record knows that link in its
+    cluster_urls / norm_url / primary_links, so match the link against records
+    older than the window. URL equality only: no fuzzy matching past 48 h.
+    """
+    if not cl.post_url:
+        return None
+    key = normalize_url(cl.post_url)
+    if not key:
+        return None
+    cutoff = now - window
+    for r in records:
+        when = parse_dt(r.get("posted_at") or r.get("when") or "")
+        if not when or when >= cutoff:
+            continue  # inside the window: the normal checks already ran
+        seen = {normalize_url(u) for u in (r.get("cluster_urls") or [])}
+        seen |= {normalize_url(u) for u in (r.get("primary_links") or [])}
+        seen.add(normalize_url(r.get("norm_url") or ""))
+        seen.discard("")
+        if key in seen:
+            age_h = (now - when).total_seconds() / 3600
+            return (f"duplicate source (this link was covered {age_h:.0f}h ago, outside the "
+                    f"{window.total_seconds() / 3600:g}h window: '{(r.get('title') or '')[:70]}' "
+                    f"by {r.get('by')} {fmt(when)})")
+    return None
+
+
+def in_quiet_hours(now: datetime, cfg: dict) -> bool:
+    q = cfg["schedule"]["quiet_hours_pt"]
+    h = now.astimezone(PT).hour
+    start, end = int(q[0]), int(q[1])
+    return start <= h < end if start < end else (h >= start or h < end)
+
+
+def decide(
+    items: list[Item],
+    cfg: dict,
+    state: dict,
+    lemmy_records: list[dict],
+    now: datetime,
+    sim: Similarity,
+    resolve_primary: bool = True,
+) -> tuple[list[Cluster], list[Cluster]]:
+    """Return (to_post, all_clusters_considered). Mutates nothing."""
+    sched = cfg["schedule"]
+    clu = cfg["clustering"]
+    lookback = timedelta(hours=float(sched["candidate_window_hours"]))
+    visible = [i for i in items if i.published and now - lookback <= i.published <= now and i.title and i.norm_url]
+    clusters = cluster_items(visible, sim, clu)
+    for cl in clusters:
+        score_cluster(cl, cfg, now)
+    # state keeps own posts longer than dedupe_hours (state_retain_hours), but
+    # every check except stale_source_hit only sees the dedupe window.
+    dedupe_window = timedelta(hours=float(sched["dedupe_hours"]))
+    retained = state.get("posted", [])
+    posted = [p for p in retained if parse_dt(p["posted_at"]) >= now - dedupe_window]
+    posted24 = [p for p in posted if counts_for_cap(p) and parse_dt(p["posted_at"]) > now - timedelta(hours=24)]
+    last_post = max((parse_dt(p["posted_at"]) for p in posted), default=None)
+    cap = int(sched["rolling_cap_24h"])
+    hard_cap = cap + int(sched["big_overflow"])
+    min_gap = timedelta(minutes=float(sched["min_gap_minutes"]))
+    dwell = timedelta(minutes=float(sched["ordinary_min_dwell_minutes"]))
+    dedupe_thr = float(clu.get("dedupe_threshold") or clu["threshold"])
+    max_age_ord = timedelta(hours=float(sched["ordinary_max_age_hours"]))
+    max_age_big = timedelta(hours=float(sched["big_max_age_hours"]))
+    min_score = float(cfg["scoring"]["post_min_score"])
+    title_thr = float(clu.get("community_title_jaccard") or 0.8)
+
+    # Topic fatigue: an ordinary story about a product we already posted about
+    # in the last N hours loses points (keeps One UI beta day from becoming
+    # five One UI posts). Big stories are exempt.
+    fat_h = float(cfg["scoring"].get("topic_fatigue_hours") or 0)
+    fat_pts = float(cfg["scoring"].get("topic_fatigue_points") or 0)
+    if fat_h and fat_pts:
+        recent_ents = [set(p.get("strong") or []) for p in posted
+                       if parse_dt(p["posted_at"]) > now - timedelta(hours=fat_h)]
+        for cl in clusters:
+            if cl.big:
+                continue
+            ents = set().union(*(i.strong for i in cl.items))
+            hits = sum(1 for r in recent_ents if ents & r)
+            if hits:
+                cl.score = round(cl.score + fat_pts * min(hits, 2), 2)
+                cl.breakdown.append(f"topic_fatigue x{min(hits, 2)} {fat_pts * min(hits, 2):+g}")
+    # Fill mode: on a slow day, after `fill_after_hours` without any post,
+    # clean single-source stories (score >= fill_min_score, no penalties) may post.
+    fill_after = float(sched.get("fill_after_hours") or 0)
+    fill_min = float(cfg["scoring"].get("fill_min_score") or min_score)
+    fill_mode = bool(fill_after) and not in_quiet_hours(now, cfg) and (
+        last_post is None or now - last_post >= timedelta(hours=fill_after))
+    big_c, ord_c = [], []
+    for cl in clusters:
+        age = now - cl.first_published        # for the dwell time
+        fresh = now - cl.last_published       # a story still being picked up stays fresh
+        if not any(i.relevant for i in cl.items):
+            cl.skip = "not Android-related"
+            continue
+        hit = community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr) or \
+            dedupe_hit(cl, posted, sim, dedupe_thr, "we posted")
+        if hit:
+            cl.skip = hit
+            continue
+        hard = [k for k in cl.flags if k in cfg["scoring"].get("hard_exclude", [])]
+        if hard:
+            cl.skip = f"excluded ({', '.join(hard)})"
+            continue
+        if cl.score < min_score and not (fill_mode and cl.score >= fill_min and not cl.flags):
+            cl.skip = f"score {cl.score} < {min_score}" + (f" (fill mode needs {fill_min} and no penalties)" if fill_mode else "")
+            continue
+        if cl.big:
+            if fresh > max_age_big:
+                cl.skip = f"big but stale (newest item {fresh.total_seconds()/3600:.1f}h old)"
+                continue
+            big_c.append(cl)
+        else:
+            if fresh > max_age_ord:
+                cl.skip = f"stale (newest item {fresh.total_seconds()/3600:.1f}h > {max_age_ord.total_seconds()/3600:g}h)"
+                continue
+            # 2+ independent outlets (owner-deduped, same count as scoring)
+            # are already corroborated, so they post on this poll. A single
+            # outlet still waits so another one can pick the story up.
+            if len(cl.outlets) < 2 and age < dwell:
+                cl.skip = f"dwell: waiting for corroboration ({int(age.total_seconds()//60)}m < {int(dwell.total_seconds()//60)}m)"
+                continue
+            ord_c.append(cl)
+
+    to_post: list[Cluster] = []
+    count = len(posted24)
+    ua = cfg["user_agent"]
+    for cl in sorted(big_c, key=lambda c: -c.score):
+        pick_representative(cl, cfg, resolve_primary, ua)
+        if not cl.post_url:
+            cl.skip = "no postable link (only corroborating sources)"
+            continue
+        hit = stale_source_hit(cl, retained, now, dedupe_window) or \
+            community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr)
+        if hit:
+            cl.skip = hit
+            continue
+        if count >= hard_cap:
+            cl.skip = f"BIG but hard cap {hard_cap}/24h reached"
+            continue
+        cl.decision = "POST (big)"
+        to_post.append(cl)
+        count += 1
+
+    # Ordinary: one per poll at most, best ranked, gap + quiet hours + cap.
+    # The last `reserved_high_priority_slots` of the rolling cap are held for
+    # score >= high_priority_min_score or a privacy flag. Once that cap is
+    # full, a story with cap_bypass_min_outlets independent outlets and that
+    # same score may still post, up to the hard cap. The same stories also
+    # skip min_gap. Quiet hours, the hard cap, and one ordinary post per poll
+    # still apply (and a big story posted this poll still blocks ordinary).
+    # A story that does not qualify is skipped and the next queued story is
+    # considered, so a lower-ranked bypass or high-priority story can still
+    # take the open slot.
+    # A bypass never posts past a higher-ranked queued story: see uses_bypass
+    # below (Sleeper 2026-12-09).
+    def rank(c: Cluster) -> float:
+        hours = (now - c.first_published).total_seconds() / 3600
+        return c.score - float(sched["age_decay_per_hour"]) * hours
+
+    reserved = int(sched.get("reserved_high_priority_slots") or 0)
+    high_min = float(cfg["scoring"].get("high_priority_min_score") or 4)
+    bypass_outlets = int(cfg["scoring"].get("cap_bypass_min_outlets") or 2)
+    open_general = max(cap - reserved, 0)
+
+    def high_priority(c: Cluster) -> bool:
+        return c.score >= high_min or "privacy" in c.flags
+
+    def cap_bypass(c: Cluster) -> bool:
+        return len(c.outlets) >= bypass_outlets and c.score >= high_min
+
+    ord_c.sort(key=rank, reverse=True)
+    quiet = in_quiet_hours(now, cfg)
+    gap_block = bool(last_post and now - last_post < min_gap and not to_post)
+    big_block = bool(to_post)
+    posted_one = False
+
+    def slot_notes(c: Cluster) -> list[str]:
+        notes: list[str] = []
+        if count >= cap:
+            notes.append("cap bypass")
+        elif count >= open_general and reserved:
+            notes.append("reserved slot")
+        if gap_block:
+            notes.append("min gap bypass")
+        return notes
+
+    def postable(c: Cluster) -> bool:
+        """The link and duplicate checks that run just before a post. Sets
+        c.skip when they fail."""
+        pick_representative(c, cfg, resolve_primary, ua)
+        if not c.post_url:
+            c.skip = "no postable link (only corroborating sources)"
+            return False
+        hit = stale_source_hit(c, retained, now, dedupe_window) or \
+            community_hit(c, lemmy_records, sim, dedupe_thr, title_thr)
+        if hit:
+            c.skip = hit
+            return False
+        return True
+
+    for idx, cl in enumerate(ord_c):
+        rk = rank(cl)
+        if posted_one:
+            cl.skip = f"queued (rank {rk:.2f}): one ordinary post per poll"
+            continue
+        if quiet:
+            cl.skip = f"queued (rank {rk:.2f}): quiet hours (PT)"
+            continue
+        if gap_block and not cap_bypass(cl):
+            waited = int((now - last_post).total_seconds() // 60)
+            need = int(min_gap.total_seconds() // 60)
+            cl.skip = f"queued (rank {rk:.2f}): min gap ({waited}m < {need}m)"
+            continue
+        if big_block:
+            cl.skip = f"queued (rank {rk:.2f}): a big story posted this poll"
+            continue
+        if count >= hard_cap:
+            cl.skip = f"queued (rank {rk:.2f}): hard cap {hard_cap}/24h reached"
+            continue
+        if count >= cap:
+            if not cap_bypass(cl):
+                cl.skip = f"queued (rank {rk:.2f}): rolling cap {cap}/24h reached"
+                continue
+        elif count >= open_general:
+            if not high_priority(cl):
+                cl.skip = (f"queued (rank {rk:.2f}): reserved high-priority slots "
+                           f"({reserved} of {cap})")
+                continue
+        # A bypass (min gap or the rolling cap) must never post past a
+        # higher-ranked queued story. If cl only gets through on a bypass,
+        # the best-ranked story that was held back by the gap or the cap
+        # (and could take that slot: high priority once the cap is full)
+        # takes the slot instead. Sorted order, so the first hit is the top.
+        # Sleeper 2026-12-09: GrapheneOS Messaging (score 6, rank 5.2) sat
+        # queued while two lower-ranked stories bypassed the cap and gap.
+        uses_bypass = cap_bypass(cl) and (count >= cap or gap_block)
+        if uses_bypass:
+            took = False
+            for earlier in ord_c[:idx]:
+                if not (earlier.skip or "").startswith("queued (rank"):
+                    continue
+                if count >= open_general and not high_priority(earlier):
+                    continue
+                earlier.skip = None
+                if postable(earlier):
+                    notes = slot_notes(earlier) + [f"bypass slot over {cl.cid}"]
+                    earlier.decision = f"POST (ordinary, rank {rank(earlier):.2f}, {', '.join(notes)})"
+                    to_post.append(earlier)
+                    cl.skip = (f"queued (rank {rk:.2f}): bypass slot went to higher-ranked "
+                               f"{earlier.cid} (rank {rank(earlier):.2f})")
+                    posted_one = took = True
+                    break
+                # Its link or duplicate check failed (skip now says why).
+                # Try the next-best held-back story.
+            if took:
+                continue
+        if not postable(cl):
+            continue
+        notes = slot_notes(cl)
+        note = (", " + ", ".join(notes)) if notes else ""
+        cl.decision = f"POST (ordinary, rank {rk:.2f}{note})"
+        to_post.append(cl)
+        posted_one = True
+    return to_post, clusters
+
+
+# --------------------------------------------------------------------------
+# Reporting
+# --------------------------------------------------------------------------
+
+
+def describe(cl: Cluster) -> str:
+    lines = [f"[{cl.cid}] score {cl.score:g}{' BIG' if cl.big else ''}  outlets={','.join(cl.outlets) or '-'}"
+             f"{' +official' if cl.official else ''}  first={fmt(cl.first_published)}",
+             f"    why: {'; '.join(cl.breakdown)}"]
+    if cl.merge_why:
+        lines.insert(2, f"    {cl.merge_why}")
+    if cl.decision:
+        lines.append(f"    -> {cl.decision}: {cl.post_title}")
+        lines.append(f"       {cl.post_url}")
+    else:
+        lines.append(f"    skip: {cl.skip}")
+    for i in sorted(cl.items, key=lambda x: x.published):
+        lines.append(f"    - {fmt(i.published)} [{i.source_id}] {i.title[:110]}")
+    return "\n".join(lines)
+
+
+DROP_LOG_LIMIT = 20
+
+
+def _dedupe_skip(skip: str) -> bool:
+    """True when the skip came from community_hit, dedupe_hit, or stale_source_hit."""
+    return (
+        skip.startswith("already in")
+        or skip.startswith("duplicate")
+        or skip.startswith("same story")
+    )
+
+
+def notable_drop(cl: Cluster, min_score: float = 3.0) -> bool:
+    """A skipped cluster worth a compact line in poster.log.
+
+    `considered:` already shows the queue, dwell, and big-story holds. This
+    catches score-floor drops of a real cluster (2+ titles or 2+ outlets) and
+    other filters on a multi-outlet story (not Android-related, hard exclude,
+    stale, no link, dedupe), which otherwise never appear.
+
+    A single-outlet cluster dropped by a dedupe check (already in !android,
+    duplicate url / source, same story) is also logged when it scores at or
+    above post_min_score, so misses like the 2026-12-07 GrapheneOS QPR2
+    article (score 7.0, rare-stem hit against an unrelated ColorOS post)
+    show up. Below the floor, single-outlet drops stay unlogged.
+    """
+    skip = cl.skip or ""
+    if cl.decision or not skip:
+        return False
+    multi = len(cl.outlets) >= 2
+    if skip.startswith("score ") and (multi or len(cl.items) >= 2):
+        return True
+    if multi and (
+        skip.startswith("not Android-related")
+        or skip.startswith("excluded")
+        or skip.startswith("stale")
+        or skip.startswith("no postable")
+        or _dedupe_skip(skip)
+    ):
+        return True
+    return (not multi) and _dedupe_skip(skip) and cl.score >= min_score
+
+
+def describe_drop(cl: Cluster) -> str:
+    outlets = ",".join(cl.outlets) or "-"
+    titles = " | ".join(i.title[:90] for i in cl.items[:4])
+    more = f" | +{len(cl.items) - 4} more" if len(cl.items) > 4 else ""
+    return f"  [{cl.cid}] score {cl.score:g} outlets={outlets}  {cl.skip}\n    {titles}{more}"
+
+
+def print_poll(now: datetime, health: list[dict], clusters: list[Cluster], to_post: list[Cluster],
+               state: dict, dry: bool, verbose: bool, min_score: float = 3.0) -> None:
+    print(f"AndroidNews v2 — {'DRY RUN' if dry else 'POST'}  now={fmt2(now)}")
+    bad = [h for h in health if h["status"] != "ok"]
+    print(f"feeds: {len(health)} ({len(health) - len(bad)} ok)" + "".join(f"\n  ! {h['id']}: {h['status']}" for h in bad))
+    p24 = [p for p in state.get("posted", []) if parse_dt(p["posted_at"]) > now - timedelta(hours=24)]
+    v2_24 = [p for p in p24 if counts_for_cap(p)]
+    print(f"rolling 24h posts: {len(v2_24)}" + (f" (+{len(p24) - len(v2_24)} v1, not counted toward cap)" if len(p24) > len(v2_24) else ""))
+    print(f"clusters: {len(clusters)}  to post: {len(to_post)}")
+    for cl in to_post:
+        print(describe(cl))
+    shown = [c for c in clusters if c not in to_post and (verbose or (c.skip and (
+        c.skip.startswith("queued") or c.skip.startswith("dwell") or "BIG" in c.skip or c.big)))]
+    if shown:
+        print("considered:")
+        for cl in sorted(shown, key=lambda c: -c.score)[: (999 if verbose else 15)]:
+            print(describe(cl))
+    drops = [c for c in clusters if c not in to_post and c not in shown and notable_drop(c, min_score)]
+    if drops:
+        print("dropped:")
+        for cl in sorted(drops, key=lambda c: -c.score)[:DROP_LOG_LIMIT]:
+            print(describe_drop(cl))
+        extra = len(drops) - DROP_LOG_LIMIT
+        if extra > 0:
+            print(f"  … {extra} more dropped clusters")
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+
+def prepare(items: list[Item], cfg: dict) -> Similarity:
+    set_synonyms(cfg.get("synonyms"))
+    for it in items:  # recompute tokens/entities with synonyms applied
+        it.toks = tokens(it.title)
+        it.strong, it.weak = entities(it.title)
+    OFFICIAL_INDEX.clear()
+    OFFICIAL_INDEX.update({it.norm_url: it for it in items if it.official})
+    clf = Classifier(cfg)
+    for it in items:
+        clf.classify(it)
+    drop_boilerplate_links(items)
+    sim = Similarity(items, cfg["clustering"])
+    SIM_REF[:] = [sim]
+    return sim
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="AndroidNews v2 poster for lemdro.id")
+    ap.add_argument("--config", default=str(ROOT / "config.yaml"))
+    ap.add_argument("--state", default=None)
+    ap.add_argument("--post", action="store_true", help="Actually post (needs $ANDROIDNEWS_PASSWORD)")
+    ap.add_argument("--verbose", "-v", action="store_true", help="Show every cluster and why")
+    ap.add_argument("--feed-cache", default=None, help="Save raw feeds here (and read them with --offline)")
+    ap.add_argument("--offline", action="store_true", help="Read feeds from --feed-cache instead of fetching")
+    ap.add_argument("--lemmy-ua", default=None, help="Override User-Agent for Lemmy reads")
+    ap.add_argument("--no-resolve-primary", action="store_true", help="Do not fetch cited primary pages for titles")
+    args = ap.parse_args(argv)
+
+    dry = not args.post
+    cfg_path = Path(args.config).expanduser()
+    cfg = yaml.safe_load(cfg_path.read_text())
+    state_path = Path(args.state) if args.state else cfg_path.parent / (cfg.get("state_file") or "state-v2.json")
+    now = datetime.now(timezone.utc)
+
+    items, health = collect_items(cfg, now, Path(args.feed_cache) if args.feed_cache else None, args.offline)
+    sim = prepare(items, cfg)
+    state = load_state(state_path)
+    prune_state(state, now, max(float(cfg["schedule"]["dedupe_hours"]),
+                                float(cfg["schedule"].get("state_retain_hours") or 0)))
+
+    community = cfg.get("community") or "android"
+    lemmy = Lemmy(cfg["api_base"], args.lemmy_ua or cfg["user_agent"])
+    try:
+        recs = lemmy_post_records(lemmy.recent_posts(community, float(cfg["schedule"]["dedupe_hours"])))
+    except Exception as exc:  # noqa: BLE001
+        # Without the community check we could repost a human's link. Fail closed.
+        print(f"Cannot read !{community} for dedupe ({exc}); not posting this poll.", file=sys.stderr)
+        return 1
+
+    # Our own account's posts on !android are added to state even if missing
+    # from it (v1 cutover, lost state file): always for dedupe and the gap, and
+    # for the rolling cap only if made after v2 went live (schedule.v2_live_at).
+    me = (cfg.get("username") or "AndroidNews").lower()
+    known = {p.get("norm_url") for p in state.get("posted", [])}
+    v2_live = parse_dt(str(cfg["schedule"].get("v2_live_at") or "")) or datetime.min.replace(tzinfo=timezone.utc)
+    for r in recs:
+        if r["by"].lower() == me and r["norm_url"] not in known:
+            src = "v2" if parse_dt(r["when"]) >= v2_live else "v1"
+            state.setdefault("posted", []).append(dict(r, posted_at=r["when"], cluster_urls=[r["norm_url"]], source=src))
+    to_post, clusters = decide(items, cfg, state, recs, now, sim, resolve_primary=not args.no_resolve_primary)
+    print_poll(now, health, clusters, to_post, state, dry, args.verbose,
+               min_score=float(cfg["scoring"]["post_min_score"]))
+    if dry or not to_post:
+        return 0
+
+    pw = os.environ.get(cfg.get("password_env") or "ANDROIDNEWS_PASSWORD")
+    if not pw:
+        print("Refusing to post: password env var is not set", file=sys.stderr)
+        return 2
+    lemmy.user_agent = cfg["user_agent"]
+    lemmy.login(cfg.get("username") or "AndroidNews", pw)
+    cid = lemmy.community_id(community)
+    errors = 0
+    for cl in to_post:
+        try:
+            lemmy.create_post(cid, cl.post_title, cl.post_url)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Failed to post {cl.post_url}: {exc}", file=sys.stderr)
+            errors += 1
+            continue
+        print(f"Posted to !{community}: {cl.post_title}  (score {cl.score}{', big' if cl.big else ''})")
+        state.setdefault("posted", []).append(record_from_cluster(cl, now))
+        save_state(state_path, state)
+    save_state(state_path, state)
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
