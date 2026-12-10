@@ -476,6 +476,8 @@ class Cluster:
     # the item lists of the parts, and a one-line why for poster.log.
     parts: list[list[Item]] = field(default_factory=list)
     merge_why: str = ""
+    # topic_fatigue fired on this ordinary cluster in this poll (Sleeper 2026-12-10).
+    fatigued: bool = False
 
     @property
     def first_published(self) -> datetime:
@@ -1800,6 +1802,15 @@ def decide(
             if hits:
                 cl.score = round(cl.score + fat_pts * min(hits, 2), 2)
                 cl.breakdown.append(f"topic_fatigue x{min(hits, 2)} {fat_pts * min(hits, 2):+g}")
+                cl.fatigued = True
+                # (a) Sleeper 2026-12-10: a positive privacy boost must not
+                # offset topic fatigue. Zero the boost, so the score is what it
+                # would be without it. The privacy flag itself stays (a privacy
+                # story in a general slot is unchanged).
+                priv_pts = float((cfg["scoring"].get("penalties") or {}).get("privacy", {}).get("points") or 0)
+                if "privacy" in cl.flags and priv_pts > 0:
+                    cl.score = round(cl.score - priv_pts, 2)
+                    cl.breakdown.append(f"privacy boost zeroed (topic_fatigue) {-priv_pts:+g}")
     # Fill mode: on a slow day, after `fill_after_hours` without any post,
     # clean single-source stories (score >= fill_min_score, no penalties) may post.
     fill_after = float(sched.get("fill_after_hours") or 0)
@@ -1883,11 +1894,24 @@ def decide(
     bypass_outlets = int(cfg["scoring"].get("cap_bypass_min_outlets") or 2)
     open_general = max(cap - reserved, 0)
 
+    # (c) Sleeper 2026-12-10: once topic_fatigue fired, a story needs
+    # topic_fatigue_slot_min_score to take a reserved slot or an overflow
+    # (rolling-cap bypass) slot.
+    fat_slot_min = float(cfg["scoring"].get("topic_fatigue_slot_min_score") or 0)
+
+    def fatigue_blocks_slot(c: Cluster) -> bool:
+        return bool(fat_slot_min) and c.fatigued and c.score < fat_slot_min
+
     def high_priority(c: Cluster) -> bool:
-        return c.score >= high_min or "privacy" in c.flags
+        return (c.score >= high_min or "privacy" in c.flags) and not fatigue_blocks_slot(c)
 
     def cap_bypass(c: Cluster) -> bool:
+        # The min-gap bypass is not an overflow slot: (c) only applies once the
+        # rolling cap is full (see overflow_ok).
         return len(c.outlets) >= bypass_outlets and c.score >= high_min
+
+    def overflow_ok(c: Cluster) -> bool:
+        return cap_bypass(c) and not fatigue_blocks_slot(c)
 
     ord_c.sort(key=rank, reverse=True)
     quiet = in_quiet_hours(now, cfg)
@@ -1939,13 +1963,15 @@ def decide(
             cl.skip = f"queued (rank {rk:.2f}): hard cap {hard_cap}/24h reached"
             continue
         if count >= cap:
-            if not cap_bypass(cl):
-                cl.skip = f"queued (rank {rk:.2f}): rolling cap {cap}/24h reached"
+            if not overflow_ok(cl):
+                note = f"; topic_fatigue needs {fat_slot_min:g}" if fatigue_blocks_slot(cl) else ""
+                cl.skip = f"queued (rank {rk:.2f}): rolling cap {cap}/24h reached{note}"
                 continue
         elif count >= open_general:
             if not high_priority(cl):
+                note = f"; topic_fatigue needs {fat_slot_min:g}" if fatigue_blocks_slot(cl) else ""
                 cl.skip = (f"queued (rank {rk:.2f}): reserved high-priority slots "
-                           f"({reserved} of {cap})")
+                           f"({reserved} of {cap}){note}")
                 continue
         # A bypass (min gap or the rolling cap) must never post past a
         # higher-ranked queued story. If cl only gets through on a bypass,
