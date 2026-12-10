@@ -82,7 +82,7 @@ scoring:
     outlets: [gsmarena]
   topic_fatigue_hours: 36      # ordinary stories sharing a product/version with a post in this window...
   topic_fatigue_points: -2.0   # ...lose this much per such post (max 2)
-  topic_fatigue_slot_min_score: 3.5  # once topic_fatigue fired: score needed for a reserved or overflow slot (0 = off). Fatigue also zeroes a positive privacy boost
+  topic_fatigue_slot_min_score: 3.5  # once topic_fatigue fired: score needed for a reserved or overflow slot (0 = off)
   hard_exclude: [deal, sponsored]   # never post, however widely covered (deal includes flash sale, price cuts, % off)
   keyword_bonus:
     points_each: 1.0

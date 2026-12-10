@@ -2354,14 +2354,14 @@ class TopicFatiguePrivacyTests(PosterTestCase):
     Android alternative" (49729511) repeated AA's GrapheneOS Pixel 11 post
     49704199 from 15 h earlier. topic_fatigue -2 fired, privacy +3 cancelled it,
     score 3.0, and the privacy flag took a reserved slot.
-    (a) fatigue zeroes a positive privacy boost.
-    (c) once fatigue fired, a reserved or overflow slot needs score >= 3.5."""
+    (c) once fatigue fired, a reserved or overflow slot needs score >= 3.5.
+    The privacy boost still counts in the score: (a), which zeroed it, was
+    reverted by Mistake Not because it also dropped the Dec 3 AA post."""
 
     AA_PIXEL11 = "GrapheneOS releases experimental builds for all four Pixel 11 models"
     AP_PIXEL11 = "The Pixel 11 finally gets its privacy-focused Android alternative"
     DEC3_GRAPHENE = "Pixel 11 gains the missing security feature that held back GrapheneOS support"
-    TWO_OUTLET_3 = "Pixel 11 privacy update rolling out"                       # -> 3.0 after (a)
-    TWO_OUTLET_4 = "Pixel 11 privacy update rolling out for Android 17"        # -> 4.0 after (a)
+    DEC3_EARLIER = "Pixel 11 Pro camera bar gets a new color"  # shares pixel11, not the same story
 
     def setUp(self) -> None:
         super().setUp()
@@ -2396,18 +2396,36 @@ class TopicFatiguePrivacyTests(PosterTestCase):
     def only(self, clusters, items):
         return next(c for c in clusters if items[0] in c.items)
 
-    # (a) ------------------------------------------------------------------
-    def test_ap_pixel11_repost_loses_the_privacy_boost_and_does_not_post(self) -> None:
+    def test_ap_pixel11_repost_keeps_score_3_and_is_blocked_from_the_reserved_slot(self) -> None:
         ap = self.items(self.AP_PIXEL11, ("valnet",))
-        to_post, clusters = self.poll(ap, self.posted_with(self.cap - 1, self.AA_PIXEL11))
+        for filled in (self.cap - self.reserved, self.cap - 1):  # slots 7 and 8
+            to_post, clusters = self.poll(ap, self.posted_with(filled, self.AA_PIXEL11))
+            cl = self.only(clusters, ap)
+            why = self.explain(clusters, to_post)
+            self.assertIn("topic_fatigue x1 -2", cl.breakdown, why)
+            self.assertIn("privacy", cl.flags, why)
+            self.assertFalse(any("zeroed" in part for part in cl.breakdown), why)
+            # 1 outlet (+2) + privacy (+3) + fatigue (-2) = 3.0, as logged.
+            self.assertAlmostEqual(cl.score, 3.0, places=2, msg=why)
+            self.assertEqual(to_post, [], why)
+            self.assertIn("reserved high-priority slots", cl.skip, why)
+            self.assertIn("topic_fatigue needs 3.5", cl.skip, why)
+
+    def test_ap_pixel11_repost_is_blocked_from_an_overflow_slot(self) -> None:
+        ap = self.items(self.AP_PIXEL11, ("valnet",))
+        to_post, clusters = self.poll(ap, self.posted_with(self.cap, self.AA_PIXEL11))
         cl = self.only(clusters, ap)
         why = self.explain(clusters, to_post)
-        self.assertIn("topic_fatigue x1 -2", cl.breakdown, why)
-        self.assertIn("privacy", cl.flags, why)
-        self.assertIn("privacy boost zeroed (topic_fatigue) -3", cl.breakdown, why)
-        # 1 outlet (+2) + fatigue (-2); the privacy +3 no longer counts.
-        self.assertAlmostEqual(cl.score, 0.0, places=2, msg=why)
+        self.assertTrue(cl.fatigued, why)
         self.assertEqual(to_post, [], why)
+        self.assertIn(f"rolling cap {self.cap}/24h", cl.skip, why)
+
+    def test_ap_pixel11_in_a_general_slot_is_unchanged(self) -> None:
+        ap = self.items(self.AP_PIXEL11, ("valnet",))
+        to_post, clusters = self.poll(ap, self.posted_with(self.cap - self.reserved - 1, self.AA_PIXEL11))
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertNotIn("reserved", to_post[0].decision)
 
     def test_privacy_boost_still_counts_when_topic_fatigue_did_not_fire(self) -> None:
         ap = self.items(self.AP_PIXEL11, ("valnet",))
@@ -2419,55 +2437,15 @@ class TopicFatiguePrivacyTests(PosterTestCase):
         self.assertEqual(len(to_post), 1, why)
         self.assertIn("reserved slot", to_post[0].decision)
 
-    def test_dec3_grapheneos_pixel11_post_would_now_fall_under_the_score_floor(self) -> None:
+    def test_dec3_grapheneos_pixel11_post_still_posts_at_4_in_a_reserved_slot(self) -> None:
         # Logged 2026-12-03 08:15 PST: 1 outlet (+2) + grapheneos (+1) + privacy
-        # (+3) + fatigue (-2) = 4, posted in a reserved slot (49395443, 62
-        # engagement). With (a) it scores 1 and no longer posts. Reported, not
-        # worked around: Mistake Not asked for (a) as written.
+        # (+3) + fatigue (-2) = 4, posted in a reserved slot (49395443).
         it = self.items(self.DEC3_GRAPHENE, ("authority-media",))
-        to_post, clusters = self.poll(it, self.posted_with(self.cap - 1, "Pixel 11 Pro camera bar gets a new color"))
+        to_post, clusters = self.poll(it, self.posted_with(self.cap - 1, self.DEC3_EARLIER))
         cl = self.only(clusters, it)
         why = self.explain(clusters, to_post)
         self.assertTrue(cl.fatigued, why)
-        self.assertAlmostEqual(cl.score, 1.0, places=2, msg=why)
-        self.assertEqual(to_post, [], why)
-
-    # (c) ------------------------------------------------------------------
-    def test_fatigued_privacy_story_at_3_cannot_take_a_reserved_slot(self) -> None:
-        its = self.items(self.TWO_OUTLET_3, ("9to5", "authority-media"))
-        for filled in (self.cap - self.reserved, self.cap - 1):  # slots 7 and 8
-            to_post, clusters = self.poll(its, self.posted_with(filled, self.AA_PIXEL11))
-            cl = self.only(clusters, its)
-            why = self.explain(clusters, to_post)
-            self.assertTrue(cl.fatigued, why)
-            self.assertIn("privacy", cl.flags, why)
-            self.assertAlmostEqual(cl.score, 3.0, places=2, msg=why)
-            self.assertEqual(to_post, [], why)
-            self.assertIn("reserved high-priority slots", cl.skip, why)
-            self.assertIn("topic_fatigue needs 3.5", cl.skip, why)
-
-    def test_fatigued_privacy_story_at_3_still_posts_in_a_general_slot(self) -> None:
-        its = self.items(self.TWO_OUTLET_3, ("9to5", "authority-media"))
-        to_post, clusters = self.poll(its, self.posted_with(self.cap - self.reserved - 1, self.AA_PIXEL11))
-        why = self.explain(clusters, to_post)
+        self.assertIn("privacy", cl.flags, why)
+        self.assertAlmostEqual(cl.score, 4.0, places=2, msg=why)
         self.assertEqual(len(to_post), 1, why)
-        self.assertNotIn("reserved", to_post[0].decision)
-
-    def test_fatigued_privacy_story_at_3_cannot_take_an_overflow_slot(self) -> None:
-        its = self.items(self.TWO_OUTLET_3, ("9to5", "authority-media"))
-        to_post, clusters = self.poll(its, self.posted_with(self.cap, self.AA_PIXEL11))
-        cl = self.only(clusters, its)
-        why = self.explain(clusters, to_post)
-        self.assertEqual(to_post, [], why)
-        self.assertIn(f"rolling cap {self.cap}/24h", cl.skip, why)
-
-    def test_fatigued_story_at_4_can_take_reserved_and_overflow_slots(self) -> None:
-        its = self.items(self.TWO_OUTLET_4, ("9to5", "authority-media"))
-        for filled, note in ((self.cap - 1, "reserved slot"), (self.cap, "cap bypass")):
-            to_post, clusters = self.poll(its, self.posted_with(filled, self.AA_PIXEL11))
-            cl = self.only(clusters, its)
-            why = self.explain(clusters, to_post)
-            self.assertTrue(cl.fatigued, why)
-            self.assertAlmostEqual(cl.score, 4.0, places=2, msg=why)
-            self.assertEqual(len(to_post), 1, why)
-            self.assertIn(note, to_post[0].decision, why)
+        self.assertIn("reserved slot", to_post[0].decision, why)

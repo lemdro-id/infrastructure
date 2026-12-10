@@ -1803,14 +1803,6 @@ def decide(
                 cl.score = round(cl.score + fat_pts * min(hits, 2), 2)
                 cl.breakdown.append(f"topic_fatigue x{min(hits, 2)} {fat_pts * min(hits, 2):+g}")
                 cl.fatigued = True
-                # (a) Sleeper 2026-12-10: a positive privacy boost must not
-                # offset topic fatigue. Zero the boost, so the score is what it
-                # would be without it. The privacy flag itself stays (a privacy
-                # story in a general slot is unchanged).
-                priv_pts = float((cfg["scoring"].get("penalties") or {}).get("privacy", {}).get("points") or 0)
-                if "privacy" in cl.flags and priv_pts > 0:
-                    cl.score = round(cl.score - priv_pts, 2)
-                    cl.breakdown.append(f"privacy boost zeroed (topic_fatigue) {-priv_pts:+g}")
     # Fill mode: on a slow day, after `fill_after_hours` without any post,
     # clean single-source stories (score >= fill_min_score, no penalties) may post.
     fill_after = float(sched.get("fill_after_hours") or 0)
