@@ -19,13 +19,17 @@ What changed from v1:
     that score, may overflow up to cap + big_overflow. Those ordinary
     stories also skip the min gap. Quiet hours, the hard cap, and one
     ordinary post per poll still apply.
-  * 48h dedupe by normalized URL, by story cluster, and by rare headline
+    * 48h dedupe by normalized URL, by story cluster, and by rare headline
     stems (3+ shared, or 2+ with one distinctive stem of 5+ characters), against
     our own state and against recent !android posts (human and bot). Generic
     leftovers (important, missing, part, support) are ignored, so 11+important
     does not match. A model number plus a generic hardware word (18+camera) is
     not enough unless the titles share a brand family, and titles that name
-    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match.
+    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match. A BIG
+    cluster, or one whose headline says rollout, launch, or official, is not
+    a similarity-duplicate of an earlier preview, leak, teardown, first look,
+    or rumor, nor of a post more than 24h older than the cluster's first
+    item, unless the token cosine is at least 0.6.
 
 Posts use the original headline and link only. No generated summaries.
 Default is --dry-run. Real posting needs --post and $ANDROIDNEWS_PASSWORD.
@@ -1540,13 +1544,126 @@ def is_event_followup(cl_fams: set[str], record: dict) -> bool:
     ("Introducing Gemini 4 Live") stays a duplicate of its "rolls out"
     coverage. Only the similarity layer honours this: same URL, title
     Jaccard and rare stems still dedupe a follow-up that repeats the old
-    story's own words."""
+    story's own words. A preview, teardown, or first look that never uses an
+    event word is not this case; is_rollout_followup covers it."""
     rec_title = record.get("title") or ""
     rec_evs = events(rec_title) | set(record.get("evs") or [])
     rec_fams = {FOLLOWUP_EVENT_FAMILIES[e] for e in rec_evs if e in FOLLOWUP_EVENT_FAMILIES}
     if not rec_fams and "leak" not in rec_evs:
         return False
     return bool(cl_fams - rec_fams) and not (cl_fams & rec_fams)
+
+
+# A later rollout is not a duplicate of an earlier preview. "preview" and
+# "first look" are not rumor penalties (a developer preview can be the news);
+# they still are not the rollout. The other words are HARD_RUMOR_HIT.
+# "memory leak" / "data leak" are not product previews: see is_preview_framing.
+PREVIEW_FRAMING_RE = re.compile(
+    r"\b(?:previews?|previewed|first looks?|leak(?:s|ed|er)?|rumou?rs?|rumou?red|"
+    r"allegedly|unconfirmed|(?:apk ?)?teardowns?|renders?|prototypes?)\b",
+    re.I,
+)
+# Headline words that mark a ship, not another write-up. Same surfaces as the
+# launch and rollout keyword bonuses, plus "official" / "officially".
+# "release" and "available" are deliberately absent: they are too common to
+# open the follow-up gate on their own.
+ROLLOUT_LAUNCH_OFFICIAL_RE = re.compile(
+    r"\b(?:roll(?:s|ing)? out|rollouts?|launch(?:es|ed|ing)?|official(?:ly)?)\b",
+    re.I,
+)
+# At or above this token cosine the headlines are a re-post, not a follow-up.
+# Live c160 was tok 0.33; a copied headline sits around 0.6 or higher.
+ROLLOUT_FOLLOWUP_TOK_MAX = 0.6
+ROLLOUT_FOLLOWUP_MIN_AGE = timedelta(hours=24)
+
+
+def is_preview_framing(title: str) -> bool:
+    """True when an existing post is a preview, leak, teardown, first look, or rumor.
+
+    A memory/data/security leak is not that framing unless the title also
+    has another preview word ("first look at the memory leak fix")."""
+    if not title or not PREVIEW_FRAMING_RE.search(title):
+        return False
+    if not _leak_hit_is_false_positive(title):
+        return True
+    stripped = RUMOR_LEAK_FALSE_POSITIVE.sub(" ", title)
+    return bool(PREVIEW_FRAMING_RE.search(stripped))
+
+
+def cluster_has_rollout_keywords(cl: Cluster) -> bool:
+    """True when a cluster headline says rollout, launch, or official."""
+    return any(ROLLOUT_LAUNCH_OFFICIAL_RE.search(t or "") for t in _cluster_titles(cl))
+
+
+def _record_when(record: dict) -> datetime | None:
+    return parse_dt(record.get("when") or record.get("posted_at") or "")
+
+
+def _stored_toks(obj: Item | dict) -> list[str]:
+    if isinstance(obj, Item):
+        return list(obj.toks)
+    stored = obj.get("toks")
+    if stored:
+        return list(stored)
+    return tokens(obj.get("title") or "")
+
+
+def token_similarity(sim: Any, item: Item | dict, record: dict, why: str = "") -> float | None:
+    """Headline token cosine for a similarity hit.
+
+    A real Similarity reports it via tok_cos. Test doubles that only return a
+    reason string ("tok=0.91") are read from that string. Unknown cosine
+    stays a duplicate: the caller treats None as "do not exempt"."""
+    tok_cos = getattr(sim, "tok_cos", None)
+    if callable(tok_cos):
+        ta, tb = _stored_toks(item), _stored_toks(record)
+        if ta and tb:
+            return float(tok_cos(ta, tb))
+    match = re.search(r"\btok=([0-9]+(?:\.[0-9]+)?)", why or "")
+    if match:
+        return float(match.group(1))
+    return None
+
+
+def is_rollout_followup(cl: Cluster, record: dict, sim: Any, item: Item | dict, why: str = "") -> bool:
+    """True when this similarity hit is a later rollout, not a re-post.
+
+    Both must hold, or the hit stands:
+      (a) the cluster is BIG, or a headline says rollout / launch / official;
+      (b) the existing post is a preview, leak, teardown, first look, or
+          rumor, or it is more than 24h older than the cluster's first item.
+    Token cosine >= 0.6 is a near-identical headline and stays a duplicate.
+    Same URL, title Jaccard, and rare stems are not consulted here; those
+    checks run first. 2026-12-11: Android Auto redesign rollout (c160) was
+    skipped against the Dec 9 APK-teardown first look (post 49704306,
+    sim 0.63, ent 1.00, tok 0.33, ~36h earlier)."""
+    if not (cl.big or cluster_has_rollout_keywords(cl)):
+        return False
+    tc = token_similarity(sim, item, record, why)
+    if tc is None or tc >= ROLLOUT_FOLLOWUP_TOK_MAX:
+        return False
+    if is_preview_framing(record.get("title") or ""):
+        return True
+    when = _record_when(record)
+    published = [i.published for i in cl.items if i.published]
+    if not when or not published:
+        return False
+    return when < min(published) - ROLLOUT_FOLLOWUP_MIN_AGE
+
+
+def _first_similarity_hit(
+    cl: Cluster, records: list[dict], sim: Any, thr: float,
+) -> tuple[dict, float, str] | None:
+    """First similarity match that is not an event or rollout follow-up."""
+    cl_fams = cluster_event_families(cl)
+    for r in records:
+        if is_event_followup(cl_fams, r):
+            continue
+        for it in cl.items:
+            s, why = sim.score(it, r)
+            if s >= thr and not is_rollout_followup(cl, r, sim, it, why):
+                return r, s, why
+    return None
 
 
 def dedupe_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, label: str) -> str | None:
@@ -1562,14 +1679,10 @@ def dedupe_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, la
             shown = ", ".join(sorted(shared))
             return (f"same story ({label}: '{r['title'][:70]}' by {r['by']}, "
                     f"rare stems {shown})")
-    cl_fams = cluster_event_families(cl)
-    for r in records:
-        if is_event_followup(cl_fams, r):
-            continue
-        for it in cl.items:
-            s, why = sim.score(it, r)
-            if s >= thr:
-                return f"same story ({label}: '{r['title'][:70]}' by {r['by']}, sim {s:.2f} {why})"
+    hit = _first_similarity_hit(cl, records, sim, thr)
+    if hit:
+        r, s, why = hit
+        return f"same story ({label}: '{r['title'][:70]}' by {r['by']}, sim {s:.2f} {why})"
     return None
 
 
@@ -1681,7 +1794,8 @@ def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float,
     """Skip if any !android post (by anyone, last 48h, human or bot) links to
     one of the cluster's URLs, or its headline matches (normalized-title
     Jaccard, shared rare stems, or the clustering similarity at the stricter
-    dedupe threshold)."""
+    dedupe threshold). The similarity layer lets a rollout follow-up through
+    (is_rollout_followup); the other three checks still block."""
     keys = {url_key(u) for u in cl.all_urls} - {""}
     for r in records:
         if url_key(r.get("norm_url") or "") in keys:
@@ -1698,14 +1812,11 @@ def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float,
             shown = ", ".join(sorted(shared))
             return (f"already in !android (post {r.get('id')}): rare stems {shown}, "
                     f"'{r['title'][:70]}' by {r['by']}")
-    cl_fams = cluster_event_families(cl)
-    for r in records:
-        if is_event_followup(cl_fams, r):
-            continue
-        for it in cl.items:
-            s, why = sim.score(it, r)
-            if s >= thr:
-                return f"already in !android (post {r.get('id')}): same story sim {s:.2f} {why}, '{r['title'][:70]}' by {r['by']}"
+    hit = _first_similarity_hit(cl, records, sim, thr)
+    if hit:
+        r, s, why = hit
+        return (f"already in !android (post {r.get('id')}): same story sim {s:.2f} {why}, "
+                f"'{r['title'][:70]}' by {r['by']}")
     return None
 
 
