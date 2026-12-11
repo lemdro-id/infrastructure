@@ -2449,3 +2449,284 @@ class TopicFatiguePrivacyTests(PosterTestCase):
         self.assertAlmostEqual(cl.score, 4.0, places=2, msg=why)
         self.assertEqual(len(to_post), 1, why)
         self.assertIn("reserved slot", to_post[0].decision, why)
+
+
+class TokSim:
+    """Fixed similarity and token cosine, so a gate can be tested on its own."""
+
+    def __init__(self, sim: float = 0.63, tok: float = 0.33) -> None:
+        self._sim = sim
+        self._tok = tok
+
+    def score(self, a, b):
+        return self._sim, f"ent=1.00 tok={self._tok:.2f}"
+
+    def tok_cos(self, a, b):
+        return self._tok
+
+
+class BareSim:
+    """Similarity with no token cosine at all. Unknown tok stays a duplicate."""
+
+    def score(self, a, b):
+        return 0.70, "ent=1.00"
+
+
+class AndroidAutoRolloutFollowupTests(PosterTestCase):
+    """2026-12-11 c160: the Android Auto redesign rollout (score 10, BIG;
+    Android Authority 04:07 PT, Android Police, 9to5Google, The Verge) was
+    skipped as already in !android against Mustachius_Grumpius's post
+    49704306 (2026-12-09 23:49Z). That post is the Android Authority
+    APK-teardown first look, ~36h earlier. The live poll logged
+    sim 0.63, ent 1.00, tok 0.33.
+
+    The filler headlines stand in for the rest of that morning's feed.
+    Without them this four-article corpus leaves Android Police under the
+    token floor, so the four never form one cluster, and the token cosine
+    against the first look is not in the live band."""
+
+    POST_ID = 49704306
+    POST_AT = datetime(2026, 12, 9, 23, 49, 1, tzinfo=timezone.utc)
+    NOW = datetime(2026, 12, 11, 8, 0, tzinfo=poster.PT)
+    FIRST_LOOK = (
+        "Here's your first look at the new Android Auto UI with a light theme and Quick Settings"
+    )
+    FIRST_LOOK_URL = (
+        "https://www.androidauthority.com/android-auto-redesign-ui-first-look-apk-teardown-3743306/"
+    )
+    ROWS = (
+        ("authority-media", datetime(2026, 12, 11, 4, 7, tzinfo=poster.PT),
+         "Google begins rolling out redesigned Android Auto UI to beta users",
+         "https://www.androidauthority.com/google-rolling-out-redesigned-android-auto-ui-beta-3745600/"),
+        ("valnet", datetime(2026, 12, 11, 5, 6, tzinfo=poster.PT),
+         "Android Auto's Cielo redesign is here, and it looks like Windows on wheels",
+         "https://www.androidpolice.com/new-android-auto-look-drops-on-beta-builds/"),
+        ("9to5", datetime(2026, 12, 11, 6, 3, tzinfo=poster.PT),
+         "Google starts rolling out major Android Auto redesign [Gallery]",
+         "https://9to5google.com/2026/12/11/google-starts-rolling-out-major-android-auto-redesign-gallery/"),
+        ("vox", datetime(2026, 12, 11, 6, 52, tzinfo=poster.PT),
+         "Android Auto\u2019s big redesign is starting to roll out",
+         "https://www.theverge.com/tech/1054724/android-auto-redesign-beta"),
+    )
+    # Common Android-news words, so "android" / "auto" / "ui" are not the
+    # whole corpus. None of these is an Android Auto redesign headline.
+    FILLERS = (
+        "Pixel 11 battery drain after the latest update",
+        "Samsung Galaxy S26 Ultra camera samples leak",
+        "WhatsApp backup rolls out on Android",
+        "Google Messages adds a new reaction",
+        "One UI 8.5 beta expands to more phones",
+        "Android 17 QPR2 reaches Pixel phones",
+        "Gemini app gets a redesign on Android",
+        "Play Store policy changes for developers",
+        "Nothing Phone 4 launches in more countries",
+        "Xiaomi 18 camera hardware detailed",
+        "Car widgets show up in a hands-on setup",
+        "Google Maps navigation update for drivers",
+        "Forum users post dashboard screenshots",
+        "Beta testers report a new interface",
+        "Light theme and dark theme screenshots",
+        "A settings tile appears in the beta build",
+    )
+
+    def news_items(self) -> list[poster.Item]:
+        return [self.item(title, outlet, published=pub, url=url)
+                for outlet, pub, title, url in self.ROWS]
+
+    def filler_items(self) -> list[poster.Item]:
+        base = self.NOW - timedelta(hours=10)
+        return [self.item(title, f"fill{i % 6}", published=base - timedelta(minutes=20 * i),
+                          url=f"https://example.com/fill/{i}")
+                for i, title in enumerate(self.FILLERS)]
+
+    def first_look_record(self) -> dict:
+        rec = self.record(self.FIRST_LOOK, by="Mustachius_Grumpius", post_id=self.POST_ID,
+                          url=self.FIRST_LOOK_URL)
+        strong, weak = poster.entities(self.FIRST_LOOK)
+        rec["strong"] = sorted(strong)
+        rec["weak"] = sorted(weak)
+        rec["evs"] = sorted(poster.events(self.FIRST_LOOK))
+        rec["toks"] = poster.tokens(self.FIRST_LOOK)
+        rec["when"] = self.POST_AT.isoformat()
+        return rec
+
+    def test_c160_rollout_is_allowed_against_the_first_look(self) -> None:
+        news = self.news_items()
+        rec = self.first_look_record()
+        now = self.NOW.astimezone(timezone.utc)
+        gap = min(i.published for i in news) - poster.parse_dt(rec["when"])
+        self.assertGreater(gap, timedelta(hours=36))
+        self.assertGreater(gap, timedelta(hours=24))
+        self.assertTrue(poster.is_preview_framing(self.FIRST_LOOK))
+        self.assertEqual(poster.events(self.FIRST_LOOK), set())
+
+        sim = poster.prepare(news + self.filler_items(), self.cfg)
+        cl = poster.Cluster(items=news)
+        poster.score_cluster(cl, self.cfg, now)
+        self.assertTrue(cl.big, cl.breakdown)
+        self.assertEqual(cl.score, 10.0, cl.breakdown)
+        self.assertEqual(len(cl.outlets), 4, cl.outlets)
+        self.assertTrue(poster.cluster_has_rollout_keywords(cl))
+
+        scored = [(it, *sim.score(it, rec)) for it in news]
+        _item, best_s, best_why = max(scored, key=lambda row: row[1])
+        tok = float(best_why.split("tok=")[1].split()[0])
+        thr = float(self.cfg["clustering"]["dedupe_threshold"])
+        # Live log: sim 0.63 ent=1.00 tok=0.33. This corpus lands in that band,
+        # above the 0.5 dedupe threshold and under the 0.6 re-post block.
+        self.assertGreaterEqual(best_s, thr, best_why)
+        self.assertIn("ent=1.00", best_why)
+        self.assertAlmostEqual(best_s, 0.63, delta=0.05, msg=best_why)
+        self.assertAlmostEqual(tok, 0.33, delta=0.05, msg=best_why)
+        self.assertLess(tok, poster.ROLLOUT_FOLLOWUP_TOK_MAX)
+        self.assertIsNone(poster.community_hit(cl, [rec], sim, thr, 0.8))
+        self.assertIsNone(poster.dedupe_hit(cl, [rec], sim, thr, "we posted"))
+
+        to_post, clusters = self.poll(news + self.filler_items(), now=now, lemmy=[rec])
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        posted = to_post[0]
+        self.assertTrue(posted.big, why)
+        self.assertEqual(posted.score, 10.0, why)
+        self.assertEqual(len(posted.outlets), 4, why)
+        self.assertEqual(posted.decision, "POST (big)", why)
+        self.assertIn(self.ROWS[0][2], {i.title for i in posted.items})
+        for c in clusters:
+            self.assertNotIn(str(self.POST_ID), c.skip or "", why)
+
+
+class RolloutFollowupEdgeTests(PosterTestCase):
+    """The c160 exemption's boundaries. Titles are disjoint on purpose so
+    rare stems and Jaccard do not decide the case before the similarity gate."""
+
+    def built(self, titles: list[str], *, big: bool = False, hours_ago: float = 4.0) -> poster.Cluster:
+        published = self.now - timedelta(hours=hours_ago)
+        items = [self.item(title, f"edge{n}", published=published) for n, title in enumerate(titles)]
+        cl = poster.Cluster(items=items)
+        cl.big = big
+        return cl
+
+    def post(self, title: str, cl: poster.Cluster, hours_before_first: float, *,
+             url: str = "https://news.example/earlier") -> dict:
+        rec = self.record(title, post_id=49704306, url=url)
+        strong, weak = poster.entities(title)
+        rec["strong"] = sorted(strong)
+        rec["weak"] = sorted(weak)
+        rec["evs"] = sorted(poster.events(title))
+        rec["toks"] = poster.tokens(title)
+        first = min(i.published for i in cl.items)
+        rec["when"] = (first - timedelta(hours=hours_before_first)).isoformat()
+        return rec
+
+    def assert_sim_layer(self, cl: poster.Cluster, rec: dict) -> None:
+        """The similarity gate is what fires, not URL / Jaccard / rare stems."""
+        self.assertEqual(poster.rare_stem_overlap(cl.items[0].title, rec["title"]), set(),
+                         (cl.items[0].title, rec["title"]))
+        self.assertLess(poster.title_jaccard(cl.items[0].title, rec["title"]), 0.8)
+
+    def test_keyword_and_preview_vocabulary(self) -> None:
+        self.assertEqual(poster.ROLLOUT_FOLLOWUP_TOK_MAX, 0.6)
+        self.assertEqual(poster.ROLLOUT_FOLLOWUP_MIN_AGE, timedelta(hours=24))
+        for title in (
+            "Google begins rolling out the opal wafer program",
+            "ColorOS 17 rollout schedule expands",
+            "Samsung launches the opal wafer",
+            "Google officially details the opal wafer",
+        ):
+            cl = self.built([title])
+            self.assertTrue(poster.cluster_has_rollout_keywords(cl), title)
+        for title in (
+            "Google releases the opal wafer",
+            "The opal wafer is available now",
+            "The opal wafer debuts today",
+        ):
+            cl = self.built([title])
+            self.assertFalse(poster.cluster_has_rollout_keywords(cl), title)
+            self.assertFalse(cl.big)
+        for title in (
+            "Here's your first look at the opal wafer",
+            "APK teardown reveals the opal wafer",
+            "Opal wafer leak shows a new sensor",
+            "Opal wafer rumor points to a new sensor",
+            "Early look is not this, but an opal wafer preview is",
+            "Samsung allegedly preparing an opal wafer",
+        ):
+            self.assertTrue(poster.is_preview_framing(title), title)
+        for title in (
+            "Android 16 memory leak drains Pixel batteries",
+            "A data leak exposes Pixel user records",
+            "Google begins rolling out redesigned Android Auto UI to beta users",
+        ):
+            self.assertFalse(poster.is_preview_framing(title), title)
+
+    def test_high_token_similarity_still_skipped(self) -> None:
+        cl = self.built(["Google begins rolling out the opal wafer program"], big=True)
+        rec = self.post("Neon mica board first look", cl, hours_before_first=36)
+        self.assert_sim_layer(cl, rec)
+        for tok in (0.6, 0.91):
+            hit = poster.community_hit(cl, [rec], TokSim(tok=tok), 0.5, 0.8)
+            self.assertIn("same story sim", hit, tok)
+            self.assertIn("49704306", hit, tok)
+            own = poster.dedupe_hit(cl, [rec], TokSim(tok=tok), 0.5, "we posted")
+            self.assertIn("same story", own, tok)
+            self.assertIn("we posted", own, tok)
+
+    def test_non_big_non_rollout_still_skipped(self) -> None:
+        cl = self.built(["Opal wafer gains a mica coating", "Opal wafer gains a mica finish"])
+        self.assertFalse(cl.big)
+        self.assertFalse(poster.cluster_has_rollout_keywords(cl))
+        rec = self.post("Neon mica board first look", cl, hours_before_first=36)
+        self.assert_sim_layer(cl, rec)
+        hit = poster.community_hit(cl, [rec], TokSim(tok=0.33), 0.5, 0.8)
+        self.assertIn("same story sim", hit)
+
+    def test_recent_non_preview_under_24h_still_skipped(self) -> None:
+        cl = self.built(["Google begins rolling out the opal wafer program"], big=True)
+        for hours in (1, 23, 24):
+            rec = self.post("Neon mica board ships to stores", cl, hours_before_first=hours)
+            self.assertFalse(poster.is_preview_framing(rec["title"]))
+            self.assert_sim_layer(cl, rec)
+            hit = poster.community_hit(cl, [rec], TokSim(tok=0.33), 0.5, 0.8)
+            self.assertIn("same story sim", hit, hours)
+
+    def test_followup_cases_are_allowed(self) -> None:
+        cl = self.built(["Google begins rolling out the opal wafer program"], big=True)
+        # Just under the re-post cap, and the post is a preview.
+        preview = self.post("Neon mica board first look", cl, hours_before_first=36)
+        self.assertIsNone(poster.community_hit(cl, [preview], TokSim(tok=0.599), 0.5, 0.8))
+        # Not a preview, but more than 24h older than the first item.
+        older = self.post("Neon mica board ships to stores", cl, hours_before_first=24 + 1 / 60)
+        self.assertIsNone(poster.community_hit(cl, [older], TokSim(tok=0.33), 0.5, 0.8))
+        self.assertIsNone(poster.dedupe_hit(cl, [older], TokSim(tok=0.33), 0.5, "we posted"))
+        # A preview from an hour ago still must not swallow the rollout.
+        recent = self.post("Neon mica board first look", cl, hours_before_first=1)
+        self.assertIsNone(poster.community_hit(cl, [recent], TokSim(tok=0.33), 0.5, 0.8))
+        # (a) is also satisfied by a rollout keyword when the cluster is not BIG.
+        ordinary = self.built(["Google begins rolling out the opal wafer program"])
+        self.assertFalse(ordinary.big)
+        rec = self.post("Neon mica board teardown", ordinary, hours_before_first=2)
+        self.assertIsNone(poster.community_hit(ordinary, [rec], TokSim(tok=0.33), 0.5, 0.8))
+
+    def test_same_link_and_rare_stems_still_block(self) -> None:
+        url = "https://news.example/opal-wafer"
+        cl = self.built(["Google begins rolling out the opal wafer program"], big=True)
+        cl.items[0].url = url
+        cl.items[0].norm_url = poster.normalize_url(url)
+        rec = self.post("Neon mica board first look", cl, hours_before_first=36, url=url)
+        hit = poster.community_hit(cl, [rec], TokSim(tok=0.33), 0.5, 0.8)
+        self.assertIn("same link", hit)
+
+        stemmed = self.built(["Zinc meson wafer rollout begins tomorrow"], big=True)
+        old = self.post("Zinc meson wafer teardown is a first look", stemmed, hours_before_first=36,
+                        url="https://news.example/zinc")
+        self.assertTrue(poster.rare_stem_overlap(stemmed.items[0].title, old["title"]))
+        hit = poster.community_hit(stemmed, [old], TokSim(tok=0.2), 0.5, 0.8)
+        self.assertIn("rare stems", hit)
+        self.assertNotIn("same story sim", hit)
+
+    def test_unknown_token_cosine_stays_a_duplicate(self) -> None:
+        cl = self.built(["Google begins rolling out the opal wafer program"], big=True)
+        rec = self.post("Neon mica board first look", cl, hours_before_first=36)
+        self.assertIn("same story sim", poster.community_hit(cl, [rec], BareSim(), 0.5, 0.8))
+        # HighSim reports tok=0.91 and has no tok_cos. That is still a re-post.
+        self.assertIn("same story sim", poster.community_hit(cl, [rec], HighSim(), 0.5, 0.8))
