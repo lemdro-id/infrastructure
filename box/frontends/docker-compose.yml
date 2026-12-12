@@ -2,7 +2,7 @@
 name: frontends
 services:
   nginx:
-    image: nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
+    image: nginx:1.30.9-alpine@sha256:f4d899d80aace5e118306956588eb256be0a1bcac97058d98e4788cd1c9082d5
     network_mode: host
     restart: always
     # Directory mount (not a single-file bind): Ansible's atomic rename of nginx.conf stays visible in the
