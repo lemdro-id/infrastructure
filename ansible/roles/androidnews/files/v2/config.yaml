@@ -174,8 +174,12 @@ scoring:
     privacy:
       points: 3
       # Signal only as the app: case-sensitive 'Signal' (scoped (?-i:)), minus radio/cell/turn-signal contexts (change F 2026-11-22)
+      # "privacy" is not a hardware screen feature (2026-12-12). Privacy Display /
+      # privacy screen / privacy filter / privacy glass / privacy protector
+      # (and those plurals) do not match. A later real term still does: another
+      # "privacy", or GrapheneOS / end-to-end encryption / the other terms here.
       patterns:
-        - '\b((?<!\blose )(?<!\blost )(?<!\blosing )(?<!\bloses )(?<!\bcell )(?<!\bgps )(?<!\bturn )(?<!\bweak )(?<!\bstrong )(?<!\bwifi )(?<!\bwi-fi )(?<!\bradio )(?<!\bphone )(?<!\bmobile )(?<!\bno )(?<!\b5g )(?<!\blte )(?<!\btv )(?<!\bbad )(?<!\bpoor )(?<!\bbetter )(?<!\bstop )(?<!\btraffic )(?<!\bclear )(?<!\bmixed )(?<!\bwarning )(?<!\bdistress )(?<!\bbuy )(?<!\bsell )(?<!\bsends )(?<!\bsend )(?<!\bsending )(?-i:Signal)\b(?![''’]?\s*(strength|bars?|booster|loss|issues?|range|coverage|quality|processing|processor|light|lights|amplifier|repeater|jammers?|interference|noise|drops?|towers?|reception)\b)|proton ?(mail|vpn|pass|drive)?|tor browser|mullvad|duckduckgo|grapheneos|e2ee|end-to-end encrypt\w*|encrypted messag\w*|spyware|stalkerware|surveillance|privacy)\b'
+        - '\b((?<!\blose )(?<!\blost )(?<!\blosing )(?<!\bloses )(?<!\bcell )(?<!\bgps )(?<!\bturn )(?<!\bweak )(?<!\bstrong )(?<!\bwifi )(?<!\bwi-fi )(?<!\bradio )(?<!\bphone )(?<!\bmobile )(?<!\bno )(?<!\b5g )(?<!\blte )(?<!\btv )(?<!\bbad )(?<!\bpoor )(?<!\bbetter )(?<!\bstop )(?<!\btraffic )(?<!\bclear )(?<!\bmixed )(?<!\bwarning )(?<!\bdistress )(?<!\bbuy )(?<!\bsell )(?<!\bsends )(?<!\bsend )(?<!\bsending )(?-i:Signal)\b(?![''’]?\s*(strength|bars?|booster|loss|issues?|range|coverage|quality|processing|processor|light|lights|amplifier|repeater|jammers?|interference|noise|drops?|towers?|reception)\b)|proton ?(mail|vpn|pass|drive)?|tor browser|mullvad|duckduckgo|grapheneos|e2ee|end-to-end encrypt\w*|encrypted messag\w*|spyware|stalkerware|surveillance|privacy(?!\s+(?:displays?|screens?|filters?|glass|protectors?)\b))\b'
         # AI-training privacy. Also keyword bonuses above. Any cluster title counts.
         - '\bai training\b'
         - '\bopt[- ]out\b'

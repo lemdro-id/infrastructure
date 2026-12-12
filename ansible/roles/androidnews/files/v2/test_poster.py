@@ -1527,6 +1527,125 @@ class ChangeCPenaltyTests(PosterTestCase):
         self.assertFalse(any("topic_fatigue" in part for part in big.breakdown), big.breakdown)
 
 
+class PrivacyHardwarePhraseTests(PosterTestCase):
+    """2026-12-12: bare "privacy" (+3) matched Samsung's "Privacy Display"
+    hardware feature on a PhoneArena Galaxy S27 Ultra post and lifted it from
+    2 to 5. Same class of slip as the Signal app-only exclusion. The screen
+    phrases do not count; a real privacy term in the same title still does."""
+
+    def flags(self, title: str) -> dict:
+        return self.item(title).flags
+
+    def test_hardware_screen_phrases_do_not_trigger_privacy(self) -> None:
+        # The audit case: one outlet, no other bonus or penalty. Was 5, stays 2.
+        plain = self.cluster([self.item(
+            "Samsung Galaxy S27 Ultra gets a brighter panel", "phonearena")])
+        hardware = self.cluster([self.item(
+            "Samsung Galaxy S27 Ultra gets Privacy Display", "phonearena")])
+        self.assertNotIn("privacy", hardware.flags)
+        self.assertAlmostEqual(plain.score, 2.0, places=2)
+        self.assertAlmostEqual(hardware.score, plain.score, places=2)
+
+        for title in (
+            "Samsung Galaxy S27 Ultra gets Privacy Display",
+            "The Samsung Galaxy S27 Ultra will feature an upgraded privacy display",
+            "Leak says Galaxy S27 Pro and Ultra will get different Privacy Displays",
+            "Galaxy S27 Ultra reportedly gets upgraded Privacy Display",
+            "PRIVACY DISPLAY comes to the Galaxy S27 Ultra",
+            "Galaxy S26 gets a privacy screen",
+            "Galaxy S26 ships privacy screens on the front",
+            "Galaxy S26 ships with a privacy filter",
+            "Galaxy S26 privacy filters cut the side view",
+            "Galaxy S26 uses privacy glass on the front",
+            "Galaxy S26 adds a privacy protector",
+            "Galaxy S26 privacy protectors cover the panel",
+            "The Galaxy S27 Pro's Privacy Display may be worse than the S27 Ultra's",
+            # "eye tracking" is not a privacy term, so it does not rescue the phrase.
+            "Galaxy S27 Ultra Privacy Display adds eye tracking",
+        ):
+            self.assertNotIn("privacy", self.flags(title), title)
+
+        # The leak penalty is unchanged; only the privacy false positive is gone.
+        leaked = self.flags(
+            "Leak says Galaxy S27 Pro and Ultra will get different Privacy Displays")
+        self.assertIn("rumor", leaked)
+        self.assertNotIn("privacy", leaked)
+
+    def test_real_privacy_stories_still_get_the_boost(self) -> None:
+        cases = (
+            # GrapheneOS is also a keyword bonus (+1) on top of privacy (+3).
+            ("A new ROM blocks a new method on Android",
+             "GrapheneOS blocks a new tracking method on Android", 4.0),
+            ("Android ships a feature that limits ads",
+             "Android privacy feature limits ad tracking", 3.0),
+            ("Pixel messages gain a new lock",
+             "Pixel messages gain end-to-end encryption", 3.0),
+            ("Android gets a new default for messages",
+             "Android gets encrypted messaging by default", 3.0),
+            ("The Pixel 11 finally gets its camera-focused Android alternative",
+             "The Pixel 11 finally gets its privacy-focused Android alternative", 3.0),
+            ("Samsung ships a tool for Gemini",
+             "Samsung privacy tool for Gemini", 3.0),
+            ("Android app shielding expands",
+             "Android privacy protection expands", 3.0),
+        )
+        for plain_title, real_title, delta in cases:
+            plain = self.cluster([self.item(plain_title)])
+            real = self.cluster([self.item(real_title)])
+            self.assertIn("privacy", real.flags, real_title)
+            self.assertNotIn("privacy", plain.flags, plain_title)
+            self.assertAlmostEqual(real.score, plain.score + delta, places=2, msg=real_title)
+
+        # "protection" and a hyphenated "privacy-focused" are not the hardware phrases.
+        self.assertIn("privacy", self.flags("Android privacy protection expands"))
+        self.assertIn("privacy", self.flags("privacy screening arrives on Android"))
+        focused = self.flags("The Pixel 11 finally gets its privacy-focused Android alternative")
+        self.assertEqual(focused["privacy"].lower(), "privacy")
+
+    def test_hardware_phrase_plus_a_real_privacy_term_still_boosts(self) -> None:
+        # The hardware phrase is not the hit. Another "privacy", or a different
+        # privacy term later in the title, still earns the +3.
+        second = self.flags(
+            "Galaxy S27 Ultra Privacy Display raises separate privacy concerns")
+        self.assertIn("privacy", second)
+        self.assertEqual(second["privacy"].lower(), "privacy")
+        self.assertNotIn("display", second["privacy"].lower())
+
+        encrypted = self.flags(
+            "Galaxy S27 Ultra Privacy Display adds end-to-end encryption")
+        self.assertIn("privacy", encrypted)
+        self.assertIn("encrypt", encrypted["privacy"].lower())
+
+        messages = self.flags(
+            "Galaxy S27 Ultra privacy screen ships with encrypted messaging")
+        self.assertIn("privacy", messages)
+        self.assertIn("encrypted", messages["privacy"].lower())
+
+        graphene = self.flags(
+            "GrapheneOS on the Galaxy S27 Ultra Privacy Display blocks tracking")
+        self.assertIn("privacy", graphene)
+        self.assertIn("grapheneos", graphene["privacy"].lower())
+
+        # The hardware phrase comes first; the later GrapheneOS term still hits.
+        later = self.flags(
+            "Galaxy S27 Ultra Privacy Display gets a GrapheneOS port")
+        self.assertIn("privacy", later)
+        self.assertIn("grapheneos", later["privacy"].lower())
+
+        # Any title: one real privacy headline still boosts a hardware cluster-mate.
+        mixed = self.cluster([
+            self.item("Samsung Galaxy S27 Ultra gets Privacy Display", "phonearena"),
+            self.item("Android privacy feature limits ad tracking", "9to5"),
+        ])
+        only_hardware = self.cluster([
+            self.item("Samsung Galaxy S27 Ultra gets Privacy Display", "phonearena"),
+            self.item("Samsung Galaxy S27 Ultra gets a brighter panel", "9to5"),
+        ])
+        self.assertIn("privacy", mixed.flags)
+        self.assertNotIn("privacy", only_hardware.flags)
+        self.assertAlmostEqual(mixed.score, only_hardware.score + 3, places=2)
+
+
 class S27EventFollowupTests(PosterTestCase):
     """2026-12-04: the Galaxy S27 price / January-launch leak cluster (7 outlets,
     score 11.5-12.5) was skipped as "already in !android (post 49390579): same
