@@ -114,6 +114,11 @@ scoring:
         # "cuts the price" / "cuts price", and "flash sale" are deals too.
         - '\b(deals?|coupon|discount\w*|black friday|cyber monday|prime day|price drop|on sale|lowest(?:[ -]ever)? prices?|price cuts?|cuts? (?:the )?prices?|flash sales?|perk that stacks)\b'
         - '(less than half the price|for (just|only) \$\d+|under \$\d+|\$\d+ off|save \$\d+|\bgrab (one|it|this)\b|\b\d+% off\b)'
+        # 2026-12-14: "at its cheapest price for months" and "new all-time low
+        # price" deal posts reached 3.0 on the price keyword. Case-insensitive
+        # (re.I). "new low" does not match hyphenated "new low-light".
+        - '\b(?:cheapest|at its cheapest|all[- ]time low|new low(?!-))\b'
+        - '\$\d+ off\b'
     sponsored:
       points: -10
       patterns: ['\b(sponsored|partner content|advertorial|presented by|in partnership with)\b', '\(ad\)']
@@ -179,7 +184,7 @@ scoring:
       # (and those plurals) do not match. A later real term still does: another
       # "privacy", or GrapheneOS / end-to-end encryption / the other terms here.
       patterns:
-        - '\b((?<!\blose )(?<!\blost )(?<!\blosing )(?<!\bloses )(?<!\bcell )(?<!\bgps )(?<!\bturn )(?<!\bweak )(?<!\bstrong )(?<!\bwifi )(?<!\bwi-fi )(?<!\bradio )(?<!\bphone )(?<!\bmobile )(?<!\bno )(?<!\b5g )(?<!\blte )(?<!\btv )(?<!\bbad )(?<!\bpoor )(?<!\bbetter )(?<!\bstop )(?<!\btraffic )(?<!\bclear )(?<!\bmixed )(?<!\bwarning )(?<!\bdistress )(?<!\bbuy )(?<!\bsell )(?<!\bsends )(?<!\bsend )(?<!\bsending )(?-i:Signal)\b(?![''’]?\s*(strength|bars?|booster|loss|issues?|range|coverage|quality|processing|processor|light|lights|amplifier|repeater|jammers?|interference|noise|drops?|towers?|reception)\b)|proton ?(mail|vpn|pass|drive)?|tor browser|mullvad|duckduckgo|grapheneos|e2ee|end-to-end encrypt\w*|encrypted messag\w*|spyware|stalkerware|surveillance|privacy(?!\s+(?:displays?|screens?|filters?|glass|protectors?)\b))\b'
+        - '\b((?<!\blose )(?<!\blost )(?<!\blosing )(?<!\bloses )(?<!\bcell )(?<!\bgps )(?<!\bturn )(?<!\bweak )(?<!\bstrong )(?<!\bwifi )(?<!\bwi-fi )(?<!\bradio )(?<!\bphone )(?<!\bmobile )(?<!\bno )(?<!\b5g )(?<!\blte )(?<!\btv )(?<!\bbad )(?<!\bpoor )(?<!\bbetter )(?<!\bstop )(?<!\btraffic )(?<!\bclear )(?<!\bmixed )(?<!\bwarning )(?<!\bdistress )(?<!\bbuy )(?<!\bsell )(?<!\bsends )(?<!\bsend )(?<!\bsending )(?-i:Signal)\b(?![''’]?\s*(strength|bars?|booster|loss|issues?|range|coverage|quality|processing|processor|light|lights|amplifier|repeater|jammers?|interference|noise|drops?|towers?|reception)\b)|proton ?(mail|vpn|pass|drive)?|tor browser|mullvad|duckduckgo|grapheneos|e2ee|end-to-end encrypt\w*|encrypted messag\w*|spyware|stalkerware|surveillance|privacy(?!\s+(?:displays?|screens?|filters?|glass|protectors?|modes?)\b))\b'
         # AI-training privacy. Also keyword bonuses above. Any cluster title counts.
         - '\bai training\b'
         - '\bopt[- ]out\b'

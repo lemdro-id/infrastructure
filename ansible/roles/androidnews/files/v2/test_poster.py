@@ -1632,7 +1632,8 @@ class PrivacyHardwarePhraseTests(PosterTestCase):
         self.assertIn("privacy", later)
         self.assertIn("grapheneos", later["privacy"].lower())
 
-        # Any title: one real privacy headline still boosts a hardware cluster-mate.
+        # 2026-12-14 supersedes the #83 rule here: when any title in the cluster
+        # names hardware screen privacy, the whole cluster gets no privacy +3.
         mixed = self.cluster([
             self.item("Samsung Galaxy S27 Ultra gets Privacy Display", "phonearena"),
             self.item("Android privacy feature limits ad tracking", "9to5"),
@@ -1641,9 +1642,95 @@ class PrivacyHardwarePhraseTests(PosterTestCase):
             self.item("Samsung Galaxy S27 Ultra gets Privacy Display", "phonearena"),
             self.item("Samsung Galaxy S27 Ultra gets a brighter panel", "9to5"),
         ])
-        self.assertIn("privacy", mixed.flags)
+        self.assertNotIn("privacy", mixed.flags)
         self.assertNotIn("privacy", only_hardware.flags)
-        self.assertAlmostEqual(mixed.score, only_hardware.score + 3, places=2)
+        self.assertAlmostEqual(mixed.score, only_hardware.score, places=2)
+
+
+class DealAndPrivacyFollowupTests(PosterTestCase):
+    """2026-12-14, Mistake Not: deal posts reached 3.0 on the price keyword, and
+    #83 missed "Privacy Mode" in a Privacy Display cluster plus an explainer
+    that got the privacy +3 from "spyware"."""
+
+    def flags(self, title: str) -> dict:
+        return self.item(title).flags
+
+    def test_cheapest_and_all_time_low_deals_are_excluded(self) -> None:
+        titles = (
+            "The Galaxy S26+ is at its cheapest price for months",
+            "The Pixel Watch 5 LTE hits new all-time low price of $329",
+        )
+        for title in titles:
+            it = self.item(title, "9to5")
+            self.assertIn("deal", it.flags, title)
+            self.assertNotIn("price", it.bonus, title)
+            to_post, clusters = self.poll([self.item(title, "9to5")])
+            self.assertEqual(to_post, [], title)
+            self.assertTrue(clusters[0].skip.startswith("excluded (deal)"), clusters[0].skip)
+
+        for title in (
+            "THE GALAXY S26+ IS AT ITS CHEAPEST PRICE FOR MONTHS",
+            "Pixel 11 gets $150 off at Best Buy",
+            "Galaxy S26 hits a new low price",
+            "Pixel Watch 5 all time low",
+        ):
+            self.assertIn("deal", self.flags(title), title)
+
+        # Hyphenated "new low-light" is a camera story, not a deal.
+        self.assertNotIn("deal", self.flags("Pixel 11 camera gets a new low-light mode"))
+
+    def test_price_keyword_still_counts_when_not_a_deal(self) -> None:
+        it = self.item("Google raises the price of the Pixel 11", "9to5")
+        self.assertNotIn("deal", it.flags)
+        self.assertIn("price", it.bonus)
+
+    def test_privacy_mode_title_and_its_cluster_get_no_privacy_bonus(self) -> None:
+        ah = "Galaxy S27 Ultra's Privacy Display 2.0 Is 40% Brighter With Privacy Mode On"
+        aa = "Samsung\u2019s Privacy Display could get 40% brighter on the Galaxy S27 Ultra"
+        self.assertNotIn("privacy", self.flags(ah))
+        self.assertNotIn("privacy", self.flags("Galaxy S26 adds Privacy Modes"))
+        alone = self.cluster([self.item(ah, "androidheadlines")])
+        plain = self.cluster([self.item("Galaxy S27 Ultra gets 40% brighter", "androidheadlines")])
+        self.assertNotIn("privacy", alone.flags)
+        self.assertAlmostEqual(alone.score, plain.score, places=2)
+
+        live = self.cluster([self.item(aa, "androidauthority"), self.item(ah, "androidheadlines")])
+        no_privacy_words = self.cluster([
+            self.item("Samsung\u2019s display could get 40% brighter on the Galaxy S27 Ultra", "androidauthority"),
+            self.item("Galaxy S27 Ultra's display 2.0 is 40% brighter", "androidheadlines"),
+        ])
+        self.assertNotIn("privacy", live.flags)
+        self.assertAlmostEqual(live.score, 4.0, places=2)
+        self.assertAlmostEqual(live.score, no_privacy_words.score, places=2)
+
+    def test_explainer_titles_get_no_privacy_bonus(self) -> None:
+        title = "What's the difference between malware, spyware and ransomware?"
+        it = self.item(title, "engadget")
+        self.assertNotIn("privacy", it.flags)
+        self.assertIn("malware", it.bonus)
+        cl = self.cluster([it])
+        self.assertNotIn("privacy", cl.flags)
+        self.assertAlmostEqual(cl.score, 3.0, places=2)
+        for t in (
+            "What\u2019s the difference between a VPN and a privacy app on Android?",
+            "What is GrapheneOS?",
+            "How to stop spyware on Android",
+        ):
+            self.assertNotIn("privacy", self.flags(t), t)
+
+    def test_real_privacy_stories_still_get_plus_three(self) -> None:
+        for plain_title, real_title, delta in (
+            ("A new ROM blocks a new method on Android",
+             "GrapheneOS blocks a new tracking method on Android", 4.0),
+            ("Android ships a feature that limits ads",
+             "Android privacy feature limits ad tracking", 3.0),
+            ("Pixel messages gain a new lock",
+             "Pixel messages gain end-to-end encryption", 3.0),
+        ):
+            plain = self.cluster([self.item(plain_title)])
+            real = self.cluster([self.item(real_title)])
+            self.assertIn("privacy", real.flags, real_title)
+            self.assertAlmostEqual(real.score, plain.score + delta, places=2, msg=real_title)
 
 
 class S27EventFollowupTests(PosterTestCase):

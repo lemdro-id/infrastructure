@@ -710,6 +710,25 @@ def _hedged_debut(title: str, match: re.Match) -> bool:
     return any(h.end() == match.end() for h in HEDGED_DEBUT_RE.finditer(title))
 
 
+# A title framed as a deal does not earn the +1 "price" keyword (2026-12-14:
+# "The Galaxy S26+ is at its cheapest price for months" reached 3.0 that way).
+PRICE_KEYWORD_HIT = re.compile(r"^(?:price|pricing|price hike|costs? \$)$", re.I)
+
+# Explainers and how-tos are not privacy news (2026-12-14: Engadget's "What's
+# the difference between malware, spyware and ransomware?" got the privacy +3
+# from "spyware"). Such a title does not contribute a privacy hit.
+PRIVACY_EXPLAINER_START = re.compile(
+    r"^\s*[\"\u201c\u2018'(]*(?:what(?:['\u2019]s| is| are) the difference|what is|what are|how to|here['\u2019]?s how)\b",
+    re.I,
+)
+
+# Hardware screen privacy (Samsung Privacy Display / Privacy Mode). When any
+# title in a cluster names it, the cluster gets no privacy +3 (2026-12-14:
+# "Galaxy S27 Ultra's Privacy Display 2.0 Is 40% Brighter With Privacy Mode On"
+# gave post 49934495 the +3 even though #83 excluded the Privacy Display title).
+PRIVACY_HARDWARE_CLUSTER = re.compile(r"\bprivacy[ -](?:displays?|screens?|modes?)\b", re.I)
+
+
 def _leak_hit_is_false_positive(title: str) -> bool:
     """True when every leak/leaks/leaked in the title is a memory/data leak."""
     leaks = list(RUMOR_LEAK_WORD.finditer(title))
@@ -748,6 +767,8 @@ class Classifier:
                 if m:
                     item.flags[cat] = m.group(0)
                     break
+        if "privacy" in item.flags and PRIVACY_EXPLAINER_START.search(hay):
+            del item.flags["privacy"]
         # "memory leak" / "data leak" are not product-rumor leaks.
         if "rumor" in item.flags and RUMOR_LEAK_WORD.search(item.flags["rumor"]) and _leak_hit_is_false_positive(hay):
             del item.flags["rumor"]
@@ -762,6 +783,8 @@ class Classifier:
             # First hit that is not a hedged "could debut" (that one earns no +1).
             m = next((m for m in p.finditer(hay) if not _hedged_debut(hay, m)), None)
             if m:
+                if "deal" in item.flags and PRICE_KEYWORD_HIT.match(m.group(0)):
+                    continue
                 item.bonus[m.group(0).lower()] = p.pattern
         src = self.source_cfg.get(item.source_id, {})
         need = src.get("require_pattern")
@@ -1230,6 +1253,8 @@ def score_cluster(cl: Cluster, cfg: dict, now: datetime, *, apply_solo: bool = T
             if "privacy" in i.flags:
                 flags["privacy"] = i.flags["privacy"]
                 break
+    if "privacy" in flags and any(PRIVACY_HARDWARE_CLUSTER.search(i.title or "") for i in cl.items):
+        del flags["privacy"]
     # AI-feature fluff: any title, after the ChatGPT-vs-Gemini item-level skip.
     if "ai_feature" not in flags:
         for i in cl.items:
