@@ -44,6 +44,34 @@ clustering:
   tok_alone: 0.55             # headline token cosine that matches on its own (no shared product needed)
   link_tok_min: 0.05           # floor when two items cite the same primary page
 
+# 2026-12-14 (Mistake Not): primary outlets. A single-outlet story from one of these
+# that is about the Google platform gets scoring.google_platform_bonus, and a corroborated
+# cluster with no postable link may link one of their originals (primary_attach).
+# Source ids, not outlet ids. AP has no public RSS feed: ap-news is listed so it counts
+# if a feed is ever added; it matches nothing today.
+primary_outlets:
+  sources: [androidauthority-news, 9to5google, keyword-android, keyword-devices, ap-news]
+
+# Which original a corroborated cluster may link (poster.attach_primary_original). Only when
+# every cluster item is role: corroborate (no postable link) and 2+ independent outlets.
+# The primary item must share min_shared distinctive words (headline + URL slug, not bare
+# numbers, in at most max(df_min_cap, df_frac * corpus) items) with ONE cluster item, and be
+# published from before_hours before the cluster's first item to after_hours after its last.
+primary_attach:
+  min_shared: 4
+  df_min_cap: 20
+  df_frac: 0.04
+  before_hours: 36
+  after_hours: 6
+  exclude_flags: [deal, sponsored, howto, listicle, roundup, opinion, review]
+
+# Dropped-cluster log (poster.print_poll): every considered cluster that is not posted or held
+# gets one line, once. seen_file sits beside state-v2.json and remembers what was logged;
+# entries older than keep_hours are forgotten.
+drop_log:
+  seen_file: drops-seen.json
+  keep_hours: 72
+
 primary_min_citations: 2       # outlets citing the same official page before we link that page instead
 primary_link_domains:          # outbound links to these count as "the primary source" (layer 1)
   - blog.google
@@ -106,6 +134,30 @@ scoring:
       - '\b(?:ai training|opt[- ]out|data training)\b'
       - '\b(android \d+(\.\d+)?|one ui \d+(\.\d+)?|pixel drop|feature drop|qpr\d)\b'
       - '\b(bootloader|grapheneos|lineageos|calyxos|custom roms?|root(ed|ing)|play integrity|app verification|developer verification|sideload(ing)?|unlock(ed|ing)?)\b'
+  # 2026-12-14 (Mistake Not): +1 for a primary outlet's single-outlet Google-platform story:
+  # Android apps on other platforms, Play policy, new Android OS features, Gemini app
+  # features. Primary outlets are primary_outlets.sources. Only clusters with at most one
+  # independent outlet; deals, sponsored, how-tos, listicles, roundups, opinion pieces and
+  # accessory headlines never get it. Matched on the headline, case-insensitive.
+  google_platform_bonus:
+    points: 1.0
+    exclude_flags: [deal, sponsored, howto, listicle, roundup, opinion]
+    exclude_title:
+      - '\b(?:cases?|chargers?|charging (?:dock|stand|pad)|adapters?|cables?|earbuds?|buds|headphones?|headsets?|speakers?|keyboards?|mouse|stylus|straps?|bands?|docks?|stands?|power banks?|screen protectors?|accessor(?:y|ies)|qi2|magsafe)\b'
+    patterns:
+      # Android apps on other platforms ("run Android apps on a Mac").
+      - '\b(?:run(?:s|ning)?|bring(?:s|ing)?|port(?:s|ing)?|stream(?:s|ing)?|install(?:s|ing)?)\b[^.]{0,30}\bandroid apps?\b'
+      - '\bandroid apps?\b[^.]{0,40}\b(?:on|to|for) (?:a |an |the |your |any )?(?:mac(?:os|books?)?s?|windows(?: \d+)?|pcs?|chromebooks?|chromeos|ios|iphones?|linux|desktops?|laptops?|cars?|tvs?)\b'
+      # Play policy.
+      - '\b(?:google )?play (?:store |console )?(?:polic(?:y|ies)|rules|requirements|developer program|enforcement)\b'
+      - '\bgoogle play\b[^.]{0,50}\b(?:will (?:now )?(?:require|force|ban|block|reject|remove|suspend)|requires?|forces?|bans?|blocks?|rejects?)\b'
+      # New Android OS features.
+      - '\bandroid \d+(?:\.\d+)?\b[^.]{0,80}\b(?:features?|settings?|adds?|gets?|getting|brings?|introduces?|lets?|will let|supports?)\b'
+      - '\b(?:new|upcoming) android (?:features?|settings?|modes?)\b'
+      - '\bandroid\b[^.]{0,60}\b(?:finally|now) (?:lets?|gets?|adds?|supports?)\b'
+      # Gemini app features.
+      - '\bgemini (?:app|live)\b'
+      - '\bgemini\b[^.]{0,40}\b(?:lets? you|adds?|gets?|can now|new feature)\b'
   penalties:
     deal:
       points: -6

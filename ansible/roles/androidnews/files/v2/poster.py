@@ -39,6 +39,7 @@ Passwords and JWTs are never printed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import math
@@ -49,6 +50,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import Counter, defaultdict
+from functools import lru_cache
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -482,6 +484,9 @@ class Cluster:
     merge_why: str = ""
     # topic_fatigue fired on this ordinary cluster in this poll (Sleeper 2026-12-10).
     fatigued: bool = False
+    # Set when the postable link is a primary outlet's original that did not join
+    # the cluster (see attach_primary_original): a one-line why for poster.log.
+    attach_why: str = ""
 
     @property
     def first_published(self) -> datetime:
@@ -729,6 +734,26 @@ PRIVACY_EXPLAINER_START = re.compile(
 PRIVACY_HARDWARE_CLUSTER = re.compile(r"\bprivacy[ -](?:displays?|screens?|modes?)\b", re.I)
 
 
+# "X is building / working on / testing Y ... and you can try it now": the thing
+# exists and is available, so the soft "in the works" hedge is not a rumor
+# (2026-12-14: AA "Google is building a way to run Android apps on a Mac without
+# an emulator, and you can try it now" lost 4.5 points as a single-source rumor).
+# Only the soft work phrases are cleared, and only when nothing else in the title
+# is a rumor term: "leaks", "reportedly", "could soon" etc. still apply.
+RUMOR_WORK_PHRASE = re.compile(r"\b(?:is building|is working on|is testing|preparing to)\b", re.I)
+AVAILABLE_NOW = re.compile(
+    r"\b(?:you can (?:try|download|install|use|test|get)\b.{0,12}\b(?:now|today)"
+    r"|available (?:to (?:try|test|download) )?(?:now|today)|now available"
+    r"|try it (?:now|today|yourself)|rolling out now)\b",
+    re.I,
+)
+
+
+@lru_cache(maxsize=64)
+def _compiled(patterns: tuple[str, ...]) -> list[re.Pattern[str]]:
+    return [re.compile(p, re.I) for p in patterns]
+
+
 def _leak_hit_is_false_positive(title: str) -> bool:
     """True when every leak/leaks/leaked in the title is a memory/data leak."""
     leaks = list(RUMOR_LEAK_WORD.finditer(title))
@@ -772,6 +797,10 @@ class Classifier:
         # "memory leak" / "data leak" are not product-rumor leaks.
         if "rumor" in item.flags and RUMOR_LEAK_WORD.search(item.flags["rumor"]) and _leak_hit_is_false_positive(hay):
             del item.flags["rumor"]
+        if "rumor" in item.flags and RUMOR_WORK_PHRASE.fullmatch(item.flags["rumor"]) and AVAILABLE_NOW.search(hay):
+            rest = RUMOR_WORK_PHRASE.sub(" ", hay)
+            if not any(p.search(rest) for p in self.penalty_res.get("rumor", [])):
+                del item.flags["rumor"]
         # Bare "Gemini" in a ChatGPT-vs-Gemini (or similar) headline is the
         # competitor being displaced, not an AI-feature announcement.
         # The -2 weight is unchanged; only this misfire is cleared.
@@ -1199,6 +1228,37 @@ def merge_lead_noun_clusters(clusters: list[Cluster], window: timedelta, sim: An
 # --------------------------------------------------------------------------
 
 
+def google_platform_hit(cl: Cluster, cfg: dict) -> str | None:
+    """+1 for a primary outlet's single-outlet Google-platform story.
+
+    Mistake Not 2026-12-14. Primary = scoring-independent config
+    primary_outlets.sources (Android Authority, 9to5Google, blog.google; AP has
+    no feed). Google-platform = scoring.google_platform_bonus.patterns: Android
+    apps on other platforms, Play policy, new Android OS features, Gemini app
+    features. The cluster must have at most one independent news outlet (two or
+    more are already corroborated), the matching headline must come from a
+    primary source, and it must not be a deal, sponsored, how-to, listicle,
+    roundup or opinion headline, nor name an accessory. Returns the matched
+    text or None."""
+    gp = (cfg.get("scoring") or {}).get("google_platform_bonus") or {}
+    if not gp or len(cl.outlets) > 1:
+        return None
+    primary = set((cfg.get("primary_outlets") or {}).get("sources") or [])
+    pats = _compiled(tuple(gp.get("patterns") or ()))
+    skip_title = _compiled(tuple(gp.get("exclude_title") or ()))
+    skip_flags = set(gp.get("exclude_flags") or ())
+    for i in sorted(cl.items, key=lambda x: x.published or datetime.max.replace(tzinfo=timezone.utc)):
+        if i.source_id not in primary or not i.relevant or skip_flags & set(i.flags):
+            continue
+        if any(p.search(i.title) for p in skip_title):
+            continue
+        for p in pats:
+            m = p.search(i.title)
+            if m:
+                return m.group(0)[:40]
+    return None
+
+
 def score_cluster(cl: Cluster, cfg: dict, now: datetime, *, apply_solo: bool = True) -> None:
     sc = cfg["scoring"]
     pen_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
@@ -1218,6 +1278,11 @@ def score_cluster(cl: Cluster, cfg: dict, now: datetime, *, apply_solo: bool = T
         kb = min(len(kws) * float(sc["keyword_bonus"]["points_each"]), float(sc["keyword_bonus"]["max"]))
         s += kb
         parts.append(f"keywords {sorted(kws)[:3]} +{kb:g}")
+    gp_hit = google_platform_hit(cl, cfg)
+    if gp_hit:
+        gp_pts = float(sc["google_platform_bonus"]["points"])
+        s += gp_pts
+        parts.append(f"google_platform +{gp_pts:g} ('{gp_hit}')")
     # Deal, listicle, opinion, and the other framing flags come from the median
     # item. One outlet calling a story a deal does not make it a deal.
     def item_pen(i: Item) -> float:
@@ -1316,7 +1381,89 @@ def apply_solo_outlet_penalty(cl: Cluster, cfg: dict) -> None:
         cl.breakdown.append(f"solo_{cl.outlets[0]} {pts:+g}")
 
 
-def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str) -> None:
+def url_slug_tokens(url: str) -> set[str]:
+    """Stemmed words of the last URL path segment ("android-18-sbc-dual-channel-
+    bluetooth-audio.html" -> android, 18, sbc, dual, channel, bluetooth, audio).
+    Numeric article ids (3745931, _id185561) are dropped."""
+    seg = urllib.parse.urlparse(url or "").path.rstrip("/").rsplit("/", 1)[-1]
+    seg = re.sub(r"\.html?$", "", seg.lower())
+    out: set[str] = set()
+    for t in re.split(r"[^a-z0-9]+", seg):
+        if not t or t in STOPWORDS or (t.isdigit() and len(t) >= 4) or re.fullmatch(r"id\d+", t):
+            continue
+        out.add(stem(t))
+    return out - STOPWORDS
+
+
+def _attach_tokens(item: Item, sim: Similarity, df_cap: int) -> set[str]:
+    """Headline + URL-slug tokens that are distinctive in this poll's corpus:
+    not a bare number, and in at most df_cap items (android, pixel, galaxy,
+    samsung are too common to count; model codes like av2/s27 count)."""
+    toks = set(item.toks) | url_slug_tokens(item.url)
+    return {t for t in toks if not t.isdigit() and t not in STOPWORDS and sim.df.get(t, 0) <= df_cap}
+
+
+def attach_primary_original(cl: Cluster, cfg: dict, pool: list[Item]) -> bool:
+    """A corroborated cluster with no postable item (every outlet is
+    role: corroborate) may link a primary outlet's original that did not join
+    the cluster (2026-12-14: Android 18 Bluetooth audio from PhoneArena +
+    Android Headlines was dropped as "no postable link" while Android
+    Authority's original sat in its own cluster).
+
+    Matching rule (all must hold, config primary_attach):
+      * the candidate is an item from primary_outlets.sources with role post,
+        relevant, not a deal/sponsored/how-to/listicle/roundup/opinion/review headline
+        and not already a member of the cluster;
+      * it was published between first-item minus before_hours (36) and
+        last-item plus after_hours (6);
+      * it shares at least min_shared (4) distinctive tokens with ONE
+        single cluster item, counting headline words and URL-slug words.
+        Distinctive = not a bare number, and in at most
+        max(df_min_cap, df_frac * corpus) items of the corpus (generic words
+        like android/pixel/galaxy/beta never count). Tokens are not pooled
+        across cluster items, so two different stories in one cluster cannot
+        add up to a match.
+    The candidate with the most shared tokens wins (earliest on ties). Only
+    the link and headline change: the score, the outlet count and the BIG
+    decision are untouched."""
+    pa = cfg.get("primary_attach") or {}
+    if not pa or not pool or len(cl.outlets) < 2 or not SIM_REF:
+        return False
+    sim = SIM_REF[0]
+    primary = set((cfg.get("primary_outlets") or {}).get("sources") or [])
+    min_shared = int(pa.get("min_shared") or 4)
+    df_cap = max(int(pa.get("df_min_cap") or 20), int(float(pa.get("df_frac") or 0.04) * sim.n))
+    before = timedelta(hours=float(pa.get("before_hours") or 36))
+    after = timedelta(hours=float(pa.get("after_hours") or 6))
+    bad = set(pa.get("exclude_flags") or ())
+    members = {id(i) for i in cl.items}
+    first, last = cl.first_published, cl.last_published
+    member_toks = [(m, _attach_tokens(m, sim, df_cap)) for m in cl.items if m.published]
+    best: tuple[int, Item, set[str], Item] | None = None
+    for c in pool:
+        if (id(c) in members or c.source_id not in primary or c.role != "post" or not c.relevant
+                or not c.published or not c.title or not c.url or bad & set(c.flags)):
+            continue
+        if not (first - before <= c.published <= last + after):
+            continue
+        ctoks = _attach_tokens(c, sim, df_cap)
+        for m, mtoks in member_toks:
+            shared = ctoks & mtoks
+            if len(shared) >= min_shared and (
+                    best is None or (len(shared), -c.published.timestamp()) > (len(best[2]), -best[1].published.timestamp())):
+                best = (len(shared), c, shared, m)
+    if not best:
+        return False
+    _, cand, shared, member = best
+    cl.rep = cand
+    cl.post_url, cl.post_title = cand.url, cand.title
+    cl.attach_why = (f"primary original {cand.source_id} {fmt(cand.published)} attached; shares "
+                     f"{', '.join(sorted(shared))} with {member.source_id}")
+    return True
+
+
+def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
+                        pool: list[Item] | None = None) -> None:
     """Choose the link to post: official item > cited primary source (if its
     page title can be read) > earliest clean item from a good outlet."""
     sc = cfg["scoring"]
@@ -1344,6 +1491,8 @@ def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str) 
                 return
     if not postable:
         cl.rep = None
+        if pool:
+            attach_primary_original(cl, cfg, pool)
         return
     # Among clean items from preferred outlets, take the most "central"
     # headline (most similar to the rest of the cluster: the typical framing,
@@ -1984,12 +2133,24 @@ def decide(
     to_post: list[Cluster] = []
     count = len(posted24)
     ua = cfg["user_agent"]
+    def attached_link_hit(c: Cluster) -> str | None:
+        """An attached primary original was not part of the cluster when the
+        duplicate checks ran, so check its URL against our own recent posts."""
+        if not c.attach_why:
+            return None
+        key = normalize_url(c.post_url)
+        for r in posted:
+            if key in ({normalize_url(u) for u in (r.get("cluster_urls") or [])} | {normalize_url(r.get("norm_url") or "")}):
+                return (f"duplicate url (we posted: '{(r.get('title') or '')[:70]}' by {r.get('by')} "
+                        f"{fmt(parse_dt(r['when']))})")
+        return None
+
     for cl in sorted(big_c, key=lambda c: -c.score):
-        pick_representative(cl, cfg, resolve_primary, ua)
+        pick_representative(cl, cfg, resolve_primary, ua, visible)
         if not cl.post_url:
             cl.skip = "no postable link (only corroborating sources)"
             continue
-        hit = stale_source_hit(cl, retained, now, dedupe_window) or \
+        hit = attached_link_hit(cl) or stale_source_hit(cl, retained, now, dedupe_window) or \
             community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr)
         if hit:
             cl.skip = hit
@@ -2060,11 +2221,11 @@ def decide(
     def postable(c: Cluster) -> bool:
         """The link and duplicate checks that run just before a post. Sets
         c.skip when they fail."""
-        pick_representative(c, cfg, resolve_primary, ua)
+        pick_representative(c, cfg, resolve_primary, ua, visible)
         if not c.post_url:
             c.skip = "no postable link (only corroborating sources)"
             return False
-        hit = stale_source_hit(c, retained, now, dedupe_window) or \
+        hit = attached_link_hit(c) or stale_source_hit(c, retained, now, dedupe_window) or \
             community_hit(c, lemmy_records, sim, dedupe_thr, title_thr)
         if hit:
             c.skip = hit
@@ -2153,6 +2314,8 @@ def describe(cl: Cluster) -> str:
     if cl.decision:
         lines.append(f"    -> {cl.decision}: {cl.post_title}")
         lines.append(f"       {cl.post_url}")
+        if cl.attach_why:
+            lines.append(f"       link: {cl.attach_why}")
     else:
         lines.append(f"    skip: {cl.skip}")
     for i in sorted(cl.items, key=lambda x: x.published):
@@ -2160,7 +2323,8 @@ def describe(cl: Cluster) -> str:
     return "\n".join(lines)
 
 
-DROP_LOG_LIMIT = 20
+DROP_TITLE_CHARS = 100
+DROP_REASON_CHARS = 120
 
 
 def _dedupe_skip(skip: str) -> bool:
@@ -2172,46 +2336,69 @@ def _dedupe_skip(skip: str) -> bool:
     )
 
 
-def notable_drop(cl: Cluster, min_score: float = 3.0) -> bool:
-    """A skipped cluster worth a compact line in poster.log.
-
-    `considered:` already shows the queue, dwell, and big-story holds. This
-    catches score-floor drops of a real cluster (2+ titles or 2+ outlets) and
-    other filters on a multi-outlet story (not Android-related, hard exclude,
-    stale, no link, dedupe), which otherwise never appear.
-
-    A single-outlet cluster dropped by a dedupe check (already in !android,
-    duplicate url / source, same story) is also logged when it scores at or
-    above post_min_score, so misses like the 2026-12-07 GrapheneOS QPR2
-    article (score 7.0, rare-stem hit against an unrelated ColorOS post)
-    show up. Below the floor, single-outlet drops stay unlogged.
-    """
+def is_drop(cl: Cluster) -> bool:
+    """A cluster that was considered and will not post, for a reason that is
+    final for this poll. "queued ..." and "dwell ..." are holds (the story may
+    still post), so they are not drops; the considered: list shows them."""
     skip = cl.skip or ""
-    if cl.decision or not skip:
-        return False
-    multi = len(cl.outlets) >= 2
-    if skip.startswith("score ") and (multi or len(cl.items) >= 2):
-        return True
-    if multi and (
-        skip.startswith("not Android-related")
-        or skip.startswith("excluded")
-        or skip.startswith("stale")
-        or skip.startswith("no postable")
-        or _dedupe_skip(skip)
-    ):
-        return True
-    return (not multi) and _dedupe_skip(skip) and cl.score >= min_score
+    return bool(skip) and not cl.decision and not skip.startswith(("queued", "dwell"))
+
+
+def drop_key(cl: Cluster) -> str:
+    """Stable id of one drop: the cluster's article URLs plus the kind of
+    reason (digits stripped, so "stale (13.2h > 12h)" stays one key). A new
+    article joining the cluster, or a new reason, logs the cluster again."""
+    kind = re.sub(r"-?[\d.]+", "#", (cl.skip or "").split("(")[0].split(":")[0])[:40]
+    urls = "|".join(sorted(i.norm_url for i in cl.items))
+    return hashlib.sha1(f"{urls}#{kind}".encode()).hexdigest()[:16]
 
 
 def describe_drop(cl: Cluster) -> str:
-    outlets = ",".join(cl.outlets) or "-"
-    titles = " | ".join(i.title[:90] for i in cl.items[:4])
-    more = f" | +{len(cl.items) - 4} more" if len(cl.items) > 4 else ""
-    return f"  [{cl.cid}] score {cl.score:g} outlets={outlets}  {cl.skip}\n    {titles}{more}"
+    """One line: [cluster] score outlets | reason | headline (+N more).
+    Score-floor drops also carry the score breakdown, so an audit can see
+    which penalty took the story under the floor."""
+    outlets = ",".join(cl.outlets)
+    if cl.official:
+        outlets = f"{outlets}+official" if outlets else "official"
+    outlets = outlets or "-"
+    first = min(cl.items, key=lambda i: i.published or datetime.max.replace(tzinfo=timezone.utc))
+    title = first.title.replace("\n", " ")[:DROP_TITLE_CHARS]
+    more = f" (+{len(cl.items) - 1} more)" if len(cl.items) > 1 else ""
+    reason = (cl.skip or "").replace("\n", " ")
+    if reason.startswith("score ") and cl.breakdown:
+        reason += " [" + "; ".join(cl.breakdown) + "]"
+    return f"  [{cl.cid}] {cl.score:g} {outlets} | {reason[:DROP_REASON_CHARS]} | {title}{more}"
+
+
+def load_drop_seen(path: Path, now: datetime, keep_hours: float) -> dict[str, str]:
+    """drops-seen.json: drop key -> ISO time first logged. Missing or unreadable
+    means empty (the worst case is one repeated batch of drop lines)."""
+    try:
+        raw = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    cutoff = now - timedelta(hours=keep_hours)
+    return {k: v for k, v in (raw if isinstance(raw, dict) else {}).items()
+            if isinstance(v, str) and (parse_dt(v) or now) >= cutoff}
+
+
+def save_drop_seen(path: Path, seen: dict[str, str]) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(seen, sort_keys=True))
+    tmp.replace(path)
 
 
 def print_poll(now: datetime, health: list[dict], clusters: list[Cluster], to_post: list[Cluster],
-               state: dict, dry: bool, verbose: bool, min_score: float = 3.0) -> None:
+               state: dict, dry: bool, verbose: bool, min_score: float = 3.0,
+               drop_seen: dict[str, str] | None = None) -> int:
+    """Print the poll report. Returns the number of drop lines printed.
+
+    Every considered cluster that is neither posted nor held appears once, as
+    one line under dropped: (or, for BIG clusters and in -v mode, in
+    considered: with its full breakdown). With drop_seen (live runs) a drop
+    is logged only the first time: the same cluster is skipped on every poll
+    for up to 30 h and would otherwise repeat. Without it (dry runs) every
+    drop is printed. min_score is kept for call compatibility."""
     print(f"AndroidNews v2 — {'DRY RUN' if dry else 'POST'}  now={fmt2(now)}")
     bad = [h for h in health if h["status"] != "ok"]
     print(f"feeds: {len(health)} ({len(health) - len(bad)} ok)" + "".join(f"\n  ! {h['id']}: {h['status']}" for h in bad))
@@ -2223,18 +2410,25 @@ def print_poll(now: datetime, health: list[dict], clusters: list[Cluster], to_po
         print(describe(cl))
     shown = [c for c in clusters if c not in to_post and (verbose or (c.skip and (
         c.skip.startswith("queued") or c.skip.startswith("dwell") or "BIG" in c.skip or c.big)))]
-    if shown:
+    printed = sorted(shown, key=lambda c: -c.score)[: (999 if verbose else 15)]
+    if printed:
         print("considered:")
-        for cl in sorted(shown, key=lambda c: -c.score)[: (999 if verbose else 15)]:
+        for cl in printed:
             print(describe(cl))
-    drops = [c for c in clusters if c not in to_post and c not in shown and notable_drop(c, min_score)]
-    if drops:
-        print("dropped:")
-        for cl in sorted(drops, key=lambda c: -c.score)[:DROP_LOG_LIMIT]:
+    drops = [c for c in clusters if c not in to_post and c not in printed and is_drop(c)]
+    fresh: list[Cluster] = []
+    for cl in sorted(drops, key=lambda c: -c.score):
+        if drop_seen is not None:
+            key = drop_key(cl)
+            if key in drop_seen:
+                continue
+            drop_seen[key] = now.isoformat()
+        fresh.append(cl)
+    if fresh:
+        print(f"dropped ({len(fresh)} new):" if drop_seen is not None else f"dropped ({len(fresh)}):")
+        for cl in fresh:
             print(describe_drop(cl))
-        extra = len(drops) - DROP_LOG_LIMIT
-        if extra > 0:
-            print(f"  … {extra} more dropped clusters")
+    return len(fresh)
 
 
 # --------------------------------------------------------------------------
@@ -2302,8 +2496,18 @@ def main(argv: list[str] | None = None) -> int:
             src = "v2" if parse_dt(r["when"]) >= v2_live else "v1"
             state.setdefault("posted", []).append(dict(r, posted_at=r["when"], cluster_urls=[r["norm_url"]], source=src))
     to_post, clusters = decide(items, cfg, state, recs, now, sim, resolve_primary=not args.no_resolve_primary)
-    print_poll(now, health, clusters, to_post, state, dry, args.verbose,
-               min_score=float(cfg["scoring"]["post_min_score"]))
+    # Live runs log each drop once (drops-seen.json beside the state file);
+    # dry runs have no memory and print every drop.
+    dl = cfg.get("drop_log") or {}
+    seen_path = state_path.parent / (dl.get("seen_file") or "drops-seen.json")
+    seen = None if dry else load_drop_seen(seen_path, now, float(dl.get("keep_hours") or 72))
+    n_drops = print_poll(now, health, clusters, to_post, state, dry, args.verbose,
+                         min_score=float(cfg["scoring"]["post_min_score"]), drop_seen=seen)
+    if seen is not None and n_drops:
+        try:
+            save_drop_seen(seen_path, seen)
+        except OSError as exc:  # never block a post over the log's memory
+            print(f"! could not save {seen_path.name}: {exc}", file=sys.stderr)
     if dry or not to_post:
         return 0
 
