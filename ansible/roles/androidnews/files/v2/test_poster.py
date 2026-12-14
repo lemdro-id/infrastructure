@@ -936,147 +936,135 @@ class ScheduleTests(PosterTestCase):
 
 
 class LogTests(PosterTestCase):
-    def test_print_poll_logs_multi_outlet_score_floor_drops(self) -> None:
-        titles = [
-            "ChatGPT can place Android calls and texts",
-            "ChatGPT Could Soon place Android calls",
-            "ChatGPT Android calling rolls out quietly",
-        ]
-        outlets = ["authority-media", "androidheadlines", "gsmarena"]
-        dropped = poster.Cluster(items=[self.item(t, o) for t, o in zip(titles, outlets)])
-        dropped.cid = "c042"
-        dropped.score = 2.5
-        dropped.outlets = outlets
-        dropped.skip = "score 2.5 < 3.0"
-        dropped.breakdown = ["3 outlet(s) x2.0"]
-        noise = poster.Cluster(items=[self.item("Pixel launches a tiny side note")])
-        noise.cid = "c099"
-        noise.score = 2.0
-        noise.outlets = ["9to5"]
-        noise.skip = "score 2 < 3.0"
-        noise.breakdown = ["1 outlet(s) x2.0"]
-        excluded = poster.Cluster(items=[
-            self.item("Pixel flash sale cuts the price", "9to5"),
-            self.item("Pixel flash sale cuts the price", "yahoo"),
-        ])
-        excluded.cid = "c050"
-        excluded.score = 1.0
-        excluded.outlets = ["9to5", "yahoo"]
-        excluded.skip = "excluded (deal)"
-        excluded.breakdown = ["2 outlet(s) x2.0"]
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            poster.print_poll(self.now, [], [dropped, noise, excluded], [], {"posted": []}, True, False)
-        text = buf.getvalue()
-        self.assertIn("dropped:", text)
-        self.assertIn("[c042] score 2.5 outlets=authority-media,androidheadlines,gsmarena  score 2.5 < 3.0", text)
-        self.assertIn("ChatGPT can place Android calls and texts", text)
-        self.assertIn("[c050]", text)
-        self.assertIn("excluded (deal)", text)
-        self.assertNotIn("c099", text)
-        self.assertNotIn("tiny side note", text)
+    def drop(self, cid: str, title: str, outlets: list[str], score: float, skip: str,
+             breakdown: list[str] | None = None, extra: list[str] | None = None) -> poster.Cluster:
+        titles = [title] + (extra or [])
+        outs = outlets if len(outlets) == len(titles) else [outlets[0]] * len(titles)
+        cl = poster.Cluster(items=[self.item(t, o) for t, o in zip(titles, outs)])
+        cl.cid = cid
+        cl.score = score
+        cl.outlets = sorted(set(outlets))
+        cl.skip = skip
+        cl.breakdown = breakdown or [f"{len(cl.outlets)} outlet(s) x2.0"]
+        return cl
 
-    def _drop_text(self, clusters: list[poster.Cluster], min_score: float | None = None) -> str:
+    def _drop_text(self, clusters: list[poster.Cluster], seen: dict | None = None) -> str:
         buf = io.StringIO()
-        ms = float(self.cfg["scoring"]["post_min_score"] if min_score is None else min_score)
         with redirect_stdout(buf):
-            poster.print_poll(self.now, [], clusters, [], {"posted": []}, True, False, min_score=ms)
+            poster.print_poll(self.now, [], clusters, [], {"posted": []}, True, False,
+                              min_score=3.0, drop_seen=seen)
         return buf.getvalue()
 
-    def test_print_poll_logs_single_outlet_dedupe_at_or_above_floor(self) -> None:
-        # 2026-12-07: AA GrapheneOS QPR2 (score 7.0, one outlet) was dropped as
-        # already in !android against the ColorOS 17 rollout post (49518527)
-        # and left no trace in poster.log.
-        dropped = poster.Cluster(items=[self.item(
-            "GrapheneOS delays stable Android 17 QPR2 rollout over bootloop bug",
-            "authority-media",
-            url="https://www.androidauthority.com/grapheneos-delays-android-17-qpr2-rollout-bootloop-bug/",
-        )])
-        dropped.cid = "c081"
-        dropped.score = 7.0
-        dropped.outlets = ["authority-media"]
-        dropped.skip = (
-            "already in !android (post 49518527): rare stems 17, rollout, "
-            "'Here's the ColorOS 17 December rollout schedule for Oppo, OnePlus, and' "
-            "by AndroidNews"
-        )
-        dropped.breakdown = ["1 outlet(s) x2.0"]
-        at_floor = poster.Cluster(items=[self.item(
-            "Some other Android 17 story at the score floor", "droidlife",
-        )])
-        at_floor.cid = "c081b"
-        at_floor.score = 3.0
-        at_floor.outlets = ["droidlife"]
-        at_floor.skip = "duplicate url (we posted: 'Some other Android 17 story at the score floor' by AndroidNews 12-07 09:00 PT)"
-        at_floor.breakdown = ["1 outlet(s) x2.0"]
-        text = self._drop_text([dropped, at_floor])
-        self.assertIn("dropped:", text)
-        self.assertIn("[c081] score 7 outlets=authority-media  already in !android (post 49518527)", text)
-        self.assertIn("GrapheneOS delays stable Android 17 QPR2 rollout over bootloop bug", text)
-        self.assertIn("c081b", text)
-        self.assertIn("duplicate url", text)
+    def test_single_outlet_score_floor_drop_is_logged_with_title_outlet_score_reason(self) -> None:
+        # 2026-12-14: AA "Gemini Live now lets you type and talk" (score 0) and
+        # the Mac-apps scoop (score -2.5) were dropped under the 3.0 floor and
+        # left no trace in poster.log.
+        gem = self.drop("c063", "Gemini Live now lets you type and talk in the same chat",
+                        ["authority-media"], 0.0, "score 0.0 < 3.0",
+                        ["1 outlet(s) x2.0", "penalties ai_feature('Gemini') -2"])
+        text = self._drop_text([gem])
+        self.assertIn("dropped (1):", text)
+        line = next(l for l in text.splitlines() if "[c063]" in l)
+        for part in ("[c063] 0 authority-media", "score 0.0 < 3.0",
+                     "ai_feature('Gemini') -2", "Gemini Live now lets you type and talk in the same chat"):
+            self.assertIn(part, line)
 
-    def test_print_poll_skips_single_outlet_dedupe_below_floor(self) -> None:
-        low = poster.Cluster(items=[self.item(
-            "Pixel 11 gains the missing security feature that held back GrapheneOS support",
-            "9to5",
-        )])
-        low.cid = "c082"
-        low.score = 2.0
-        low.outlets = ["9to5"]
-        low.skip = (
-            "already in !android (post 49395443): same link, "
-            "'Pixel 11 gains the missing security feature that held back GrapheneOS ' "
-            "by AndroidNews"
-        )
-        low.breakdown = ["1 outlet(s) x2.0"]
-        text = self._drop_text([low])
-        self.assertNotIn("dropped:", text)
-        self.assertNotIn("c082", text)
+    def test_every_final_drop_reason_gets_one_line(self) -> None:
+        clusters = [
+            self.drop("c001", "Single outlet under the floor", ["9to5"], 2.0, "score 2.0 < 3.0"),
+            self.drop("c002", "iOS 28 could make multitasking worth it", ["androidheadlines"], 4.0, "not Android-related"),
+            self.drop("c003", "Pixel flash sale cuts the price", ["9to5"], 4.0, "excluded (deal)"),
+            self.drop("c004", "Old news about Android 16", ["9to5"], 5.0, "stale (newest item 20.0h > 12h)"),
+            self.drop("c005", "Two corroborating outlets only", ["phonearena", "androidheadlines"], 4.0,
+                      "no postable link (only corroborating sources)",
+                      extra=["Another headline"]),
+            self.drop("c006", "Android 18 story", ["9to5"], 3.0,
+                      "already in !android (post 49922430): same link, 'x' by baatliwala"),
+            self.drop("c007", "Same product again", ["9to5"], 3.0, "duplicate url (we posted: 'x' by AndroidNews)"),
+            self.drop("c008", "Hard capped", ["9to5"], 7.0, "BIG but hard cap 10/24h reached"),
+        ]
+        text = self._drop_text(clusters)
+        for cl in clusters:
+            self.assertEqual(sum(1 for l in text.splitlines() if f"[{cl.cid}]" in l), 1, cl.cid)
+        self.assertIn("(+1 more)", next(l for l in text.splitlines() if "[c005]" in l))
 
-    def test_print_poll_logs_single_outlet_same_story_and_duplicate_source(self) -> None:
-        same = poster.Cluster(items=[self.item("Galaxy S27 Ultra leak shows a new camera", "phonearena")])
-        same.cid = "c083"
-        same.score = 5.0
-        same.outlets = ["phonearena"]
-        same.skip = (
-            "same story (we posted: 'Galaxy S27 Ultra leak shows a new camera' "
-            "by AndroidNews, rare stems s27, ultra, leak, camera)"
-        )
-        same.breakdown = ["1 outlet(s) x2.0"]
-        source = poster.Cluster(items=[self.item("The first beta of Android 18", "9to5")])
-        source.cid = "c084"
-        source.score = 5.0
-        source.outlets = ["9to5"]
-        source.skip = (
-            "duplicate source (this link was covered 67h ago, outside the 48h window: "
-            "'Google rolling out Android 18 Beta 1 for Pixel' by AndroidNews 12-04 14:00 PT)"
-        )
-        source.breakdown = ["1 outlet(s) x2.0"]
-        text = self._drop_text([same, source])
-        self.assertIn("c083", text)
-        self.assertIn("same story", text)
-        self.assertIn("c084", text)
-        self.assertIn("duplicate source", text)
+    def test_held_clusters_are_not_drops(self) -> None:
+        held = [
+            self.drop("c010", "Queued story", ["9to5"], 3.0, "queued (rank 2.50): min gap (17m < 90m)"),
+            self.drop("c011", "Waiting for a second outlet", ["9to5"], 3.0, "dwell: waiting for corroboration (12m < 45m)"),
+        ]
+        posted = self.drop("c012", "Posted story", ["9to5"], 4.0, "")
+        posted.skip = None
+        posted.decision = "POST (ordinary)"
+        text = self._drop_text(held + [posted])
+        self.assertNotIn("dropped", text)
+        self.assertEqual(poster.is_drop(posted), False)
 
-    def test_print_poll_does_not_log_single_outlet_non_dedupe_skips(self) -> None:
-        # High-scoring single-outlet exclude/stale still stay out of dropped:.
-        excluded = poster.Cluster(items=[self.item("Pixel flash sale cuts the price", "9to5")])
-        excluded.cid = "c086"
-        excluded.score = 4.0
-        excluded.outlets = ["9to5"]
-        excluded.skip = "excluded (deal)"
-        excluded.breakdown = ["1 outlet(s) x2.0"]
-        stale = poster.Cluster(items=[self.item("Old news about Android 16", "9to5")])
-        stale.cid = "c087"
-        stale.score = 5.0
-        stale.outlets = ["9to5"]
-        stale.skip = "stale (20h > 18h ordinary max age)"
-        stale.breakdown = ["1 outlet(s) x2.0"]
-        text = self._drop_text([excluded, stale])
-        self.assertNotIn("dropped:", text)
-        self.assertNotIn("c086", text)
-        self.assertNotIn("c087", text)
+    def test_drop_lines_are_compact(self) -> None:
+        long_reason = "already in !android (post 1): rare stems " + ", ".join(f"stem{i}" for i in range(60))
+        cl = self.drop("c020", "T" * 400, ["9to5"], 5.0, long_reason, extra=["B"] * 6)
+        line = poster.describe_drop(cl)
+        self.assertLess(len(line), 300)
+        self.assertNotIn("\n", line)
+
+    def test_live_runs_log_each_drop_once(self) -> None:
+        seen: dict[str, str] = {}
+        cl = self.drop("c030", "Gemini Live now lets you type and talk", ["authority-media"], 0.0, "score 0.0 < 3.0")
+        first = self._drop_text([cl], seen)
+        self.assertIn("dropped (1 new):", first)
+        # The same cluster on the next poll: new cid, score moved by topic fatigue,
+        # reason text unchanged in kind.
+        again = self.drop("c077", "Gemini Live now lets you type and talk", ["authority-media"], -2.0, "score -2.0 < 3.0")
+        again.items = cl.items
+        self.assertNotIn("dropped", self._drop_text([again], seen))
+        # A second outlet joining is a new cluster: logged again.
+        grown = self.drop("c031", "Gemini Live now lets you type and talk", ["authority-media", "9to5"], 4.0,
+                          "score 4.0 < 3.0", extra=["Gemini Live adds typing"])
+        grown.items = cl.items + [self.item("Gemini Live adds typing", "9to5")]
+        self.assertIn("dropped (1 new):", self._drop_text([grown], seen))
+        # A different reason for the same cluster is logged too.
+        other = self.drop("c032", "x", ["authority-media"], 0.0, "stale (newest item 13.0h > 12h)")
+        other.items = cl.items
+        self.assertIn("dropped (1 new):", self._drop_text([other], seen))
+        # Dry runs have no memory: every drop prints every time.
+        self.assertIn("dropped (1):", self._drop_text([cl]))
+        self.assertIn("dropped (1):", self._drop_text([cl]))
+
+    def test_seen_file_roundtrip_corruption_and_prune(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "drops-seen.json"
+            self.assertEqual(poster.load_drop_seen(path, self.now, 72), {})
+            poster.save_drop_seen(path, {
+                "fresh": (self.now - timedelta(hours=1)).isoformat(),
+                "old": (self.now - timedelta(hours=100)).isoformat(),
+            })
+            self.assertEqual(set(poster.load_drop_seen(path, self.now, 72)), {"fresh"})
+            path.write_text("not json")
+            self.assertEqual(poster.load_drop_seen(path, self.now, 72), {})
+            path.write_text("[1, 2]")
+            self.assertEqual(poster.load_drop_seen(path, self.now, 72), {})
+
+    def test_decide_marks_every_unposted_cluster_with_a_reason(self) -> None:
+        # End to end through decide(): the AA Gemini Live headline scores under the
+        # floor and is a logged drop; the iOS story is a relevance drop.
+        gem = self.prim("androidauthority-news", "Gemini Live now lets you type and talk in the same chat",
+                        "https://www.androidauthority.com/gemini-live-type-talk-3745001/", hours_ago=8)
+        ios = self.prim("androidheadlines", "iOS 28 could make iPhone multitasking worth talking about",
+                        "https://androidheadlines.com/2026/11/ios-28.html", hours_ago=7)
+        to_post, clusters = self.poll([gem, ios])
+        self.assertEqual(to_post, [])
+        drops = [c for c in clusters if poster.is_drop(c)]
+        self.assertEqual(len(drops), 2, self.explain(clusters, to_post))
+        text = self._drop_text(drops)
+        self.assertIn("Gemini Live now lets you type and talk", text)
+        self.assertIn("not Android-related", text)
+
+    def prim(self, source_id: str, title: str, url: str, hours_ago: float = 4) -> poster.Item:
+        src = next(s for s in self.cfg["sources"] if s["id"] == source_id)
+        it = poster.make_item(src, title, url, self.now - timedelta(hours=hours_ago))
+        self.clf.classify(it)
+        return it
 
 
 class ClusteringAndScoringFollowupTests(PosterTestCase):
@@ -2936,3 +2924,220 @@ class RolloutFollowupEdgeTests(PosterTestCase):
         self.assertIn("same story sim", poster.community_hit(cl, [rec], BareSim(), 0.5, 0.8))
         # HighSim reports tok=0.91 and has no tok_cos. That is still a re-post.
         self.assertIn("same story sim", poster.community_hit(cl, [rec], HighSim(), 0.5, 0.8))
+
+
+
+class PlatformAndAttachCase(PosterTestCase):
+    """Shared helpers: items built from the real source entries in config.yaml."""
+
+    def prim(self, source_id: str, title: str, url: str, hours_ago: float = 4) -> poster.Item:
+        src = next(s for s in self.cfg["sources"] if s["id"] == source_id)
+        it = poster.make_item(src, title, url, self.now - timedelta(hours=hours_ago))
+        self.clf.classify(it)
+        return it
+
+    def fillers(self, n: int = 45) -> list[poster.Item]:
+        """Unrelated Android headlines so that generic words (android, beta, pixel)
+        have a realistic document frequency."""
+        out = []
+        for k in range(n):
+            out.append(self.prim("androidpolice-news", f"Android filler {k} pixel beta galaxy topic{k} word{k}x",
+                                 f"https://www.androidpolice.com/filler-{k}-topic{k}/", hours_ago=2 + (k % 20) / 4))
+        return out
+
+
+MAC_TITLE = "Google is building a way to run Android apps on a Mac without an emulator, and you can try it now"
+MAC_URL = "https://www.androidauthority.com/android-apps-on-mac-no-emulator-3745000/"
+
+
+class GooglePlatformBonusTests(PlatformAndAttachCase):
+    """2026-12-14, Mistake Not: +1 for a primary outlet's single-outlet
+    Google-platform story, so the Mac-apps scoop clears 3.0 while deals and
+    accessories stay below it."""
+
+    def single(self, source_id: str, title: str, url: str = "") -> poster.Cluster:
+        slug = title.lower().replace(" ", "-")[:40]
+        return self.cluster([self.prim(source_id, title, url or f"https://example.com/{slug}")])
+
+    def test_mac_apps_scoop_clears_the_floor_and_posts(self) -> None:
+        it = self.prim("androidauthority-news", MAC_TITLE, MAC_URL, hours_ago=8)
+        # "is building ... you can try it now" is available, not a rumor.
+        self.assertNotIn("rumor", it.flags)
+        cl = self.cluster([it])
+        self.assertAlmostEqual(cl.score, 3.0, places=2)
+        self.assertTrue(any(b.startswith("google_platform +1") for b in cl.breakdown), cl.breakdown)
+        to_post, clusters = self.poll([it])
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].post_url, MAC_URL)
+
+    def test_building_without_available_now_is_still_a_rumor(self) -> None:
+        title = "Google is building a way to run Android apps on a Mac without an emulator"
+        it = self.prim("androidauthority-news", title, MAC_URL)
+        self.assertIn("rumor", it.flags)
+        cl = self.cluster([it])
+        self.assertLess(cl.score, 3.0)
+        # A leak term in the same title keeps the penalty even with "try it now".
+        leak = self.prim("androidauthority-news", "Leak: Google is building Mac app support, and you can try it now", MAC_URL + "x")
+        self.assertIn("rumor", leak.flags)
+
+    def test_deal_and_accessory_stay_below_the_floor(self) -> None:
+        deals = (
+            "Deal: Google AI Pro with the Gemini app is $10 off for new subscribers",
+            "The Galaxy S26+ is at its cheapest price for months",
+        )
+        for title in deals:
+            cl = self.single("9to5google", title)
+            self.assertFalse(any(b.startswith("google_platform") for b in cl.breakdown), title)
+            self.assertLess(cl.score, 3.0, title)
+            to_post, clusters = self.poll([self.prim("9to5google", title, "https://9to5google.com/x/" + title[:10])])
+            self.assertEqual(to_post, [], title)
+        accessories = (
+            "Satechi's new dock lets you run Android apps on a desktop monitor",
+            "Anker's new Android Auto adapter lets you run Gemini app on the dash",
+            "This Pixel case adds a Gemini Live button",
+        )
+        for title in accessories:
+            cl = self.single("androidauthority-news", title)
+            self.assertFalse(any(b.startswith("google_platform") for b in cl.breakdown), title)
+            self.assertLess(cl.score, 3.0, title)
+
+    def test_each_platform_category_gets_the_bonus_from_a_primary_outlet(self) -> None:
+        titles = (
+            ("androidauthority-news", "Google will let you run Android apps on Windows PCs"),
+            ("9to5google", "Google Play will now require developers to verify their identity"),
+            ("9to5google", "Android 18 adds a new setting to block spammers by area code"),
+            ("androidauthority-news", "Gemini app now lets you pick the voice for each chat"),
+        )
+        for src, title in titles:
+            cl = self.single(src, title)
+            self.assertTrue(any(b.startswith("google_platform +1") for b in cl.breakdown), (title, cl.breakdown))
+
+    def test_gemini_live_gets_the_bonus_but_ai_feature_keeps_it_under_the_floor(self) -> None:
+        cl = self.single("androidauthority-news", "Gemini Live now lets you type and talk in the same chat")
+        self.assertTrue(any(b.startswith("google_platform +1") for b in cl.breakdown))
+        self.assertAlmostEqual(cl.score, 1.0, places=2)
+
+    def test_only_primary_single_outlet_clusters_get_it(self) -> None:
+        # Not a primary outlet.
+        self.assertFalse(any(b.startswith("google_platform") for b in
+                             self.single("phonearena", MAC_TITLE).breakdown))
+        # Two independent outlets are already corroborated.
+        two = self.cluster([
+            self.prim("androidauthority-news", MAC_TITLE, MAC_URL),
+            self.prim("9to5google", "Android apps are coming to the Mac, and you can try it now", "https://9to5google.com/mac/"),
+        ])
+        self.assertFalse(any(b.startswith("google_platform") for b in two.breakdown), two.breakdown)
+        # An off-topic headline from a primary outlet gets nothing.
+        plain = self.single("androidauthority-news", "Pixel 11 camera sample shows a sunset")
+        self.assertFalse(any(b.startswith("google_platform") for b in plain.breakdown))
+        # Listicle / how-to framing never gets it.
+        howto = self.single("9to5google", "How to run Android apps on a Mac")
+        self.assertFalse(any(b.startswith("google_platform") for b in howto.breakdown))
+
+    def test_official_blog_google_single_source_gets_it(self) -> None:
+        cl = self.single("keyword-android", "Gemini app adds a new way to share your screen")
+        self.assertTrue(any(b.startswith("google_platform +1") for b in cl.breakdown), cl.breakdown)
+
+
+class PrimaryOriginalAttachTests(PlatformAndAttachCase):
+    """2026-12-14, Mistake Not: a corroborated cluster whose outlets are all
+    corroborate-only (no postable link) may link a primary outlet's original that
+    did not join the cluster. Cluster c093 (Android 18 Bluetooth audio from
+    PhoneArena + Android Headlines) was dropped as "no postable link" while
+    Android Authority's original sat in its own cluster."""
+
+    AA_TITLE = "Google is finally working on a Bluetooth audio upgrade users asked for in 2019"
+    AA_URL = "https://androidauthority.com/android-18-beta-1-sbc-dual-channel-mode-teardown-3745931"
+    PA_TITLE = "Android 18 could make even basic Bluetooth headphones sound better"
+    PA_URL = "https://phonearena.com/news/android-18-could-make-even-basic-bluetooth-headphones-sound-better_id185561"
+    AH_TITLE = "Android 18 May Make Your Old Bluetooth Speaker Sound Better With a Long-Overdue Upgrade"
+    AH_URL = "https://androidheadlines.com/2026/12/android-18-sbc-dual-channel-bluetooth-audio.html"
+
+    def c093(self, aa_hours_ago: float = 11) -> list[poster.Item]:
+        return [
+            self.prim("androidauthority-news", self.AA_TITLE, self.AA_URL, hours_ago=aa_hours_ago),
+            self.prim("phonearena", self.PA_TITLE, self.PA_URL, hours_ago=6),
+            self.prim("androidheadlines", self.AH_TITLE, self.AH_URL, hours_ago=4),
+        ]
+
+    def bt_cluster(self, clusters) -> poster.Cluster:
+        return next(c for c in clusters if any(i.source_id == "phonearena" for i in c.items))
+
+    def test_c093_picks_up_the_android_authority_link(self) -> None:
+        to_post, clusters = self.poll(self.c093() + self.fillers())
+        cl = self.bt_cluster(clusters)
+        self.assertEqual(sorted(cl.outlets), ["androidheadlines", "phonearena"])
+        self.assertNotIn("androidauthority-news", [i.source_id for i in cl.items])
+        self.assertIn(cl, to_post, self.explain(clusters, to_post))
+        self.assertEqual(cl.post_url, self.AA_URL)
+        self.assertEqual(cl.post_title, self.AA_TITLE)
+        self.assertIn("primary original androidauthority-news", cl.attach_why)
+        # Score, outlets and BIG are untouched by the attach.
+        self.assertEqual(len(cl.outlets), 2)
+        self.assertFalse(cl.big)
+        self.assertIn("link: primary original", poster.describe(cl))
+
+    def test_unrelated_android_authority_story_is_not_attached(self) -> None:
+        other = self.prim("androidauthority-news",
+                          "Android 18 Beta 1 makes it clearer which apps cannot see your precise location",
+                          "https://www.androidauthority.com/android-18-beta-1-precise-location-3743999/", hours_ago=9)
+        items = self.c093()[1:] + [other] + self.fillers()
+        to_post, clusters = self.poll(items)
+        cl = self.bt_cluster(clusters)
+        self.assertNotIn(cl, to_post)
+        self.assertEqual(cl.skip, "no postable link (only corroborating sources)")
+        self.assertEqual(cl.attach_why, "")
+
+    def test_non_primary_outlet_and_late_original_are_not_attached(self) -> None:
+        # Same story, but from Android Police (not a primary outlet).
+        ap = self.prim("androidpolice-news", self.AA_TITLE, self.AA_URL.replace("androidauthority", "androidpolice"), hours_ago=11)
+        to_post, clusters = self.poll(self.c093()[1:] + [ap] + self.fillers())
+        self.assertEqual(self.bt_cluster(clusters).skip, "no postable link (only corroborating sources)")
+        # The AA piece lands long after the cluster's last article: not its original.
+        late = self.c093()
+        late[1].published = self.now - timedelta(hours=10)
+        late[2].published = self.now - timedelta(hours=9)
+        late[0].published = self.now - timedelta(hours=1)
+        to_post, clusters = self.poll(late + self.fillers())
+        self.assertEqual(self.bt_cluster(clusters).skip, "no postable link (only corroborating sources)")
+
+    def test_no_attach_when_the_cluster_already_has_a_postable_item(self) -> None:
+        nine = self.prim("9to5google", "Android 18 may make Bluetooth speakers sound better with SBC dual channel",
+                         "https://9to5google.com/2026/12/android-18-sbc-dual-channel/", hours_ago=5)
+        to_post, clusters = self.poll(self.c093() + [nine] + self.fillers())
+        cl = self.bt_cluster(clusters)
+        self.assertEqual(cl.attach_why, "")
+        self.assertIn(cl.post_url, {nine.url, self.AA_URL})
+
+    def test_single_corroborating_outlet_is_not_attached(self) -> None:
+        to_post, clusters = self.poll([self.c093()[0], self.c093()[2]] + self.fillers())
+        cl = next(c for c in clusters if any(i.source_id == "androidheadlines" for i in c.items))
+        self.assertEqual(cl.attach_why, "")
+
+    def test_attached_link_already_posted_or_on_the_community_is_skipped(self) -> None:
+        items = self.c093() + self.fillers()
+        ours = {
+            "id": 7, "title": self.AA_TITLE, "url": self.AA_URL, "norm_url": poster.normalize_url(self.AA_URL),
+            "cluster_urls": [poster.normalize_url(self.AA_URL)], "toks": poster.tokens(self.AA_TITLE),
+            "strong": [], "weak": [], "evs": [], "primary_links": [],
+            "posted_at": (self.now - timedelta(hours=3)).isoformat(), "when": (self.now - timedelta(hours=3)).isoformat(),
+            "by": "AndroidNews(v2)", "source": "v2",
+        }
+        to_post, clusters = self.poll(items, posted=[ours])
+        cl = self.bt_cluster(clusters)
+        self.assertNotIn(cl, to_post)
+        self.assertTrue(cl.skip.startswith("duplicate url") or cl.skip.startswith("already in") or "same story" in cl.skip, cl.skip)
+        human = self.record("Google working on a Bluetooth audio upgrade", post_id=9)
+        human["norm_url"] = poster.normalize_url(self.AA_URL)
+        human["cluster_urls"] = [poster.normalize_url(self.AA_URL)]
+        to_post, clusters = self.poll(items, lemmy=[human])
+        self.assertNotIn(self.bt_cluster(clusters), to_post)
+        self.assertTrue(self.bt_cluster(clusters).skip.startswith("already in !android"), self.bt_cluster(clusters).skip)
+
+    def test_slug_tokens(self) -> None:
+        self.assertEqual(
+            poster.url_slug_tokens(self.AH_URL),
+            {poster.stem(t) for t in ("android", "18", "sbc", "dual", "channel", "bluetooth", "audio")} - poster.STOPWORDS,
+        )
+        self.assertNotIn("id185561", poster.url_slug_tokens(self.PA_URL))
+        self.assertNotIn("3745931", poster.url_slug_tokens(self.AA_URL))
