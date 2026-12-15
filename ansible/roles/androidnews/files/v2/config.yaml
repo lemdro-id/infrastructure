@@ -35,6 +35,7 @@ clustering:
   threshold: 0.42              # >= joins a cluster
   dedupe_threshold: 0.5        # stricter when matching older posts (48h, no time window)
   community_title_jaccard: 0.8  # !android check: normalized-headline word Jaccard >= this = already posted
+  human_entity_hours: 12       # 2026-12-15: skip a cluster naming the same new product (anchor + rare word, e.g. "Gemini agent") as a HUMAN !android post made from N h before the story's first article onward (within dedupe_hours); 0 = off
   resid_min: 0.12              # same product/version but residual token cos below this -> different story
   event_resid_min: 0.08        # ...unless both share an event class (release/announce/security/...)
   event_bonus: 0.12
@@ -71,6 +72,13 @@ primary_attach:
 drop_log:
   seen_file: drops-seen.json
   keep_hours: 72
+
+# 2026-12-15 (Mistake Not): link a major outlet's article (role: post, not official,
+# priority >= outlet_min_priority, no penalty) instead of the official or cited primary
+# page whenever the cluster has one. false = old order (official > cited page > outlet).
+link_choice:
+  prefer_outlet_over_official: true
+  outlet_min_priority: 2
 
 primary_min_citations: 2       # outlets citing the same official page before we link that page instead
 primary_link_domains:          # outbound links to these count as "the primary source" (layer 1)
@@ -274,6 +282,9 @@ filters:
     - '\b(?-i:Essential)(?:[''’]s)?\s+(?:Space|Pocket|Phone|PH-1|AI|app|pin|device|announc|launch|unveil|reveal|releas|confirm|tease|debut|pair)\w*'
     - '\bnothing and essential\b'
     - '\b(google[ -]tv|pixel[ -](tablet|buds)|fitbit)\b'
+    # TV hardware (2026-12-15): NVIDIA Shield, Chromecast, onn. Google TV boxes. "Shield"
+    # alone is an ordinary word, so it counts only as NVIDIA Shield or Shield TV/Pro.
+    - '\b(nvidia[ -]shield|shield[ -](tv|pro|android tv)|chromecast|onn\.?[ -](4k|google tv|tv box))\b'
   # Google's own consumer apps/services: relevant unless an exclude below also
   # matches (keeps out Search ads/business, Chrome desktop, Windows/iOS-only).
   include_unless_excluded:
