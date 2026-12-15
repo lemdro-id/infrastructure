@@ -1934,8 +1934,11 @@ class StaleSourceDedupeTests(PosterTestCase):
 
     def citing_item(self, title: str, outlet: str, hours_ago: float) -> poster.Item:
         self._n += 1
+        # Android Headlines and Android Central are role: corroborate, priority 1
+        # in config.yaml, so the official page is still the only link. A priority-2
+        # outlet article would now be linked instead (2026-12-15, link_choice).
         src = {"id": f"{outlet}-{self._n}", "name": outlet, "outlet": outlet,
-               "official": False, "role": "post", "priority": 2}
+               "official": False, "role": "corroborate", "priority": 1}
         body = f'<p>Details in <a href="{self.OFFICIAL_URL}">the developer blog</a>.</p>'
         it = poster.make_item(src, title, f"https://example.com/{outlet}/{self._n}",
                               self.now - timedelta(hours=hours_ago), body)
@@ -3226,6 +3229,10 @@ class TemplateTitleTests(PlatformAndAttachCase):
         return cl
 
     def test_cited_device_page_posts_the_built_title(self) -> None:
+        # link_choice off = the old order: the cited wiki page is linked with the
+        # built title. By default (2026-12-15) 9to5Google's article wins instead:
+        # see LinkChoiceOutletFirstTests.
+        self.cfg["link_choice"] = {"prefer_outlet_over_official": False}
         self.pages[RPDUO_URL] = RPDUO_HTML
         cl = self.cited_cluster([
             ("9to5google", "LineageOS now officially supports the Odin3 Portal and Retroid Pocket Duo",
@@ -3275,3 +3282,271 @@ class TemplateTitleTests(PlatformAndAttachCase):
         cl.items[0].primary_links = [RPDUO_URL]
         poster.pick_representative(cl, self.cfg, True, "ua")
         self.assertEqual(cl.post_title, "LineageOS now officially supports the Odin3 Portal")
+
+
+
+# ---------------------------------------------------------------------------
+# PR #88 (Mistake Not, 2026-12-15)
+# ---------------------------------------------------------------------------
+
+C199_TITLE = "Android 18 Beta 1 lays the groundwork for rival AI assistants to get Gemini-like privileges"
+LOCATION_POST = "Android 18 Beta 1 makes it clearer which apps cannot see your precise location"  # 49952552
+AV2_POST = "Android 18 Beta 1 is laying the groundwork for AV2 video support"  # 49920038
+C155_TITLE = "Android 18 Could Make Location Permissions a Little More Transparent"
+GEMINI_AGENT_HUMAN = "'Gemini agent' in the Gemini app is a new continuous chat that proactively messages you"  # 49952605
+GEMINI_AGENT_BLOG = "Meet the new Gemini agent, built to stay steps ahead"
+GEMINI_AGENT_AA = "Google takes on ChatGPT Dots and Claude Duet with its free Gemini Agent"
+GEMINI_AGENT_DL = "Everyone Can Use Gemini\u2019s New Agent for Free"
+GEMINI_AGENT_AC = "Google's new Gemini Agent handles your errands for free \u2014 and it's coming for ChatGPT and Claude"
+
+
+class VersionNoiseRareStemTests(PosterTestCase):
+    """Item 1: c199 was dropped as already posted (post 49952552) on the rare
+    stems 1, 18 and beta only. Version noise never makes a match on its own
+    when both headlines have a subject of their own."""
+
+    def test_c199_does_not_match_the_location_post(self) -> None:
+        self.assertEqual(poster.rare_stem_overlap(C199_TITLE, LOCATION_POST), set())
+        self.assertEqual(poster.rare_stem_overlap(LOCATION_POST, C199_TITLE), set())
+
+    def test_c199_does_not_match_the_av2_post_on_an_idiom(self) -> None:
+        # "lays the groundwork" is an idiom, not a subject (weak stems).
+        self.assertEqual(poster.rare_stem_overlap(C199_TITLE, AV2_POST), set())
+        for w in ("lay", "laying", "groundwork", "paves", "long", "awaited"):
+            self.assertIn(poster.stem(w), poster.WEAK_STEMS, w)
+
+    def test_same_story_with_a_real_shared_subject_still_matches(self) -> None:
+        # c155 (Android Headlines) is the location story: 18 + location.
+        self.assertEqual(poster.rare_stem_overlap(C155_TITLE, LOCATION_POST), {"18", "location"})
+
+    def test_bare_release_headlines_still_match_on_the_version(self) -> None:
+        self.assertEqual(
+            poster.rare_stem_overlap("Android 18 Beta 1 is available for Pixel phones months early",
+                                     "Google rolling out Android 18 Beta 1 for Pixel"),
+            {"18", "beta", "1"})
+        # A model code is not version noise: One UI 9.5 Beta 2 for the S26 still matches.
+        self.assertTrue(poster.rare_stem_overlap("Samsung rolls out One UI 9.5 Beta 2 for Galaxy S26 series",
+                                                 "Galaxy S26 series receives second One UI 9.5 beta update"))
+
+    def test_version_noise_helper(self) -> None:
+        for t in ("18", "1", "9.5", "qpr3", "dp2", "2026", "beta", "alpha", "canary", "preview", poster.stem("stable")):
+            self.assertTrue(poster.is_version_noise(t), t)
+        for t in ("s26", "av2", "location", "agent"):
+            self.assertFalse(poster.is_version_noise(t), t)
+
+    def test_c199_is_not_dropped_as_already_posted(self) -> None:
+        it = self.item(C199_TITLE, "authority-media")
+        cl = self.cluster([it])
+        recs = [self.record(LOCATION_POST, by="baatliwala", post_id=49952552),
+                self.record(AV2_POST, by="AndroidNews", post_id=49920038)]
+        self.assertIsNone(poster.community_hit(cl, recs, ZeroSim(), 0.5, 0.8))
+        # The real duplicate (c155 vs the location post) is still caught.
+        dup = self.cluster([self.item(C155_TITLE, "androidheadlines")])
+        hit = poster.community_hit(dup, recs[:1], ZeroSim(), 0.5, 0.8)
+        self.assertIsNotNone(hit)
+        self.assertIn("rare stems 18, location", hit)
+
+
+class HumanEntityDedupeTests(PlatformAndAttachCase):
+    """Item 2: bot post 49955994 "Meet the new Gemini agent" (blog.google,
+    13:45 PST 12-14) went up 89 min after human post 49952605 (9to5Google,
+    12:16 PST). They shared only "agent" as a rare stem (gemini is generic)
+    and the similarity was 0.2-0.4, so every existing check missed."""
+
+    def gemini_cluster_items(self) -> list[poster.Item]:
+        return [
+            self.prim("droidlife", GEMINI_AGENT_DL, "https://www.droid-life.com/2026/12/14/gemini-agent-free/", hours_ago=3.25),
+            self.prim("androidauthority-news", GEMINI_AGENT_AA, "https://www.androidauthority.com/google-gemini-agent-launch-3746276/", hours_ago=2.5),
+            self.prim("androidcentral", GEMINI_AGENT_AC, "https://www.androidcentral.com/apps-software/ai/gemini-agent", hours_ago=0.2),
+        ]
+
+    def human(self, title: str = GEMINI_AGENT_HUMAN, minutes_ago: float = 89, by: str = "baatliwala",
+              post_id: int = 49952605) -> dict:
+        r = self.record(title, by=by, post_id=post_id, url="https://9to5google.com/2026/12/14/gemini-app-agent/")
+        r["when"] = (self.now - timedelta(minutes=minutes_ago)).isoformat()
+        return r
+
+    def test_anchored_entities(self) -> None:
+        for t in (GEMINI_AGENT_HUMAN, GEMINI_AGENT_BLOG, GEMINI_AGENT_AA, GEMINI_AGENT_DL, GEMINI_AGENT_AC):
+            self.assertEqual(poster.anchored_entities(t), {"gemini agent"}, t)
+        # Version noise, model codes, established names and filler are never entities.
+        for t in ("Android 18 Beta 1 lays the groundwork for rival AI assistants",
+                  "Android Auto gets a new media player", "Gemini Live now lets you type and talk",
+                  "Galaxy S26 Ultra gets One UI 9.5", "Pixel owners report a battery bug",
+                  "WhatsApp is now getting Pixel-style call screening"):
+            self.assertEqual(poster.anchored_entities(t), set(), t)
+
+    def test_the_gemini_agent_cluster_is_skipped_after_the_human_post(self) -> None:
+        items = self.gemini_cluster_items() + self.fillers()
+        to_post, clusters = self.poll(items, lemmy=[self.human()])
+        cl = next(c for c in clusters if any(i.title == GEMINI_AGENT_AA for i in c.items))
+        self.assertNotIn(cl, to_post)
+        self.assertIn("already in !android (post 49952605): human post on gemini agent", cl.skip or "")
+        # Without the human post it would post (the bug).
+        to_post, clusters = self.poll(items)
+        self.assertTrue(any(GEMINI_AGENT_AA in (c.post_title or "") or any(i.title == GEMINI_AGENT_AA for i in c.items)
+                            for c in to_post), self.explain(clusters, to_post))
+
+    def test_bot_posts_old_human_posts_and_off_switch(self) -> None:
+        cl = self.cluster(self.gemini_cluster_items())
+        sim = poster.prepare(self.gemini_cluster_items() + self.fillers(), self.cfg)
+        win = timedelta(hours=48)
+        # Our own post never counts here (dedupe_hit / community_hit handle those).
+        self.assertIsNone(poster.human_entity_hit(cl, [self.human(by="AndroidNews")], sim, self.now, "AndroidNews", 12, win))
+        # A human post more than 12 h before the story's first article is a different story.
+        old = self.human(minutes_ago=(3.25 + 12.5) * 60)
+        self.assertIsNone(poster.human_entity_hit(cl, [old], sim, self.now, "AndroidNews", 12, win))
+        # ... but one 11 h before the story started still counts.
+        recent = self.human(minutes_ago=(3.25 + 11) * 60)
+        self.assertIsNotNone(poster.human_entity_hit(cl, [recent], sim, self.now, "AndroidNews", 12, win))
+        # 0 = off.
+        self.assertIsNone(poster.human_entity_hit(cl, [self.human()], sim, self.now, "AndroidNews", 0, win))
+
+    def test_story_stays_blocked_after_the_human_post_is_12h_old(self) -> None:
+        # 168 h replay: without anchoring on the story start, AA's article posted at
+        # 00:30 PST 12-15, 12 h 14 min after the human post.
+        cl = self.cluster(self.gemini_cluster_items())
+        sim = poster.prepare(self.gemini_cluster_items() + self.fillers(), self.cfg)
+        later = self.now + timedelta(hours=11)
+        self.assertIsNotNone(poster.human_entity_hit(cl, [self.human()], sim, later, "AndroidNews", 12, timedelta(hours=48)))
+
+    def test_different_products_and_version_only_titles_do_not_match(self) -> None:
+        cl = self.cluster(self.gemini_cluster_items())
+        sim = poster.prepare(self.gemini_cluster_items() + self.fillers(), self.cfg)
+        win = timedelta(hours=48)
+        for title in ("Gemini Notebook can now turn your notes into comics",
+                      "Gemini Live gets new voices",
+                      "Android 18 Beta 1 makes it clearer which apps cannot see your precise location"):
+            self.assertIsNone(poster.human_entity_hit(cl, [self.human(title)], sim, self.now, "AndroidNews", 12, win), title)
+
+    def test_config_has_the_window(self) -> None:
+        self.assertEqual(self.cfg["clustering"]["human_entity_hours"], 12)
+
+
+SHIELD_AH = "NVIDIA Is Testing Dolby Vision on a New Shield TV Seven Years After the 2019 Model"
+SHIELD_9TO5 = "A new NVIDIA Shield TV could be coming soon"
+
+
+class TvHardwareRelevanceTests(PosterTestCase):
+    """Item 3: the NVIDIA Shield TV successor stories (AH c201, 9to5 c205) were
+    tagged "not Android-related"."""
+
+    def test_shield_and_google_tv_hardware_are_relevant(self) -> None:
+        for title in (SHIELD_AH, SHIELD_9TO5, "NVIDIA Shield Pro gets a new update",
+                      "Chromecast with Google TV gets a price cut", "The new Google TV Streamer is here",
+                      "Walmart's onn 4K Pro streaming box gets a refresh", "Android TV box maker releases firmware"):
+            self.assertTrue(self.item(title).relevant, title)
+
+    def test_shield_as_an_ordinary_word_is_not(self) -> None:
+        for title in ("Shield your data from trackers with this browser trick",
+                      "A privacy shield for your laptop camera"):
+            self.assertFalse(self.item(title).relevant, title)
+
+
+class LinkChoiceOutletFirstTests(PlatformAndAttachCase):
+    """Item 4: link a major outlet's article instead of the official or cited
+    primary page whenever the cluster has one. blog.google has an all-time
+    median score of 3.5 (n=6); the LineageOS wiki link scored 7 vs 29 for
+    9to5Google's article on the same story."""
+
+    BLOG_URL = "https://blog.google/innovation-and-ai/products/gemini-app/new-gemini-agent"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._http_get = poster.http_get
+        poster._TITLE_CACHE.clear()
+        self.pages: dict[str, str] = {}
+
+        def fake_get(url, ua, accept=None, timeout=25):
+            if url not in self.pages:
+                raise OSError("no such page")
+            return 200, url, self.pages[url]
+        poster.http_get = fake_get
+
+    def tearDown(self) -> None:
+        poster.http_get = self._http_get
+        poster._TITLE_CACHE.clear()
+
+    def test_official_item_loses_to_a_major_outlet(self) -> None:
+        blog = self.prim("keyword-android", GEMINI_AGENT_BLOG, self.BLOG_URL, hours_ago=4)
+        aa = self.prim("androidauthority-news", GEMINI_AGENT_AA, "https://www.androidauthority.com/google-gemini-agent-launch-3746276/", 3)
+        dl = self.prim("droidlife", GEMINI_AGENT_DL, "https://www.droid-life.com/2026/12/14/gemini-agent-free/", 3)
+        cl = self.cluster([blog, aa, dl])
+        poster.pick_representative(cl, self.cfg, False, "ua")
+        self.assertEqual(cl.post_url, aa.url)
+        self.assertIn("preferred over the official page", cl.link_why)
+        cl.decision = "POST (ordinary)"
+        self.assertIn("link: outlet article androidauthority-news", poster.describe(cl))
+
+    def test_cited_blog_page_loses_to_a_major_outlet(self) -> None:
+        # The real 12-14 case: no blog.google item in the cluster, but the
+        # outlets cite it (cited page / OFFICIAL_INDEX path).
+        self.pages[self.BLOG_URL] = f"<html><head><title>{GEMINI_AGENT_BLOG}</title></head></html>"
+        aa = self.prim("androidauthority-news", GEMINI_AGENT_AA, "https://www.androidauthority.com/google-gemini-agent-launch-3746276/", 3)
+        dl = self.prim("droidlife", GEMINI_AGENT_DL, "https://www.droid-life.com/2026/12/14/gemini-agent-free/", 3)
+        ac = self.prim("androidcentral", GEMINI_AGENT_AC, "https://www.androidcentral.com/apps-software/ai/gemini-agent", 1)
+        for it in (aa, dl, ac):
+            it.primary_links = {self.BLOG_URL}
+        cl = self.cluster([aa, dl, ac])
+        poster.pick_representative(cl, self.cfg, True, "ua")
+        self.assertEqual(cl.post_url, aa.url)
+        self.assertIn("preferred over the cited primary page", cl.link_why)
+
+    def test_lineageos_wiki_loses_to_9to5google(self) -> None:
+        self.pages[RPDUO_URL] = RPDUO_HTML
+        nine = self.prim("9to5google", "LineageOS now officially supports the Odin3 Portal and Retroid Pocket Duo",
+                         "https://9to5google.com/2026/12/14/lineageos-odin3-rpduo/", 10)
+        aa = self.prim("androidauthority-news", "LineageOS brings Android 17 to the Odin 3 Portal and Retroid Pocket Duo",
+                       "https://www.androidauthority.com/lineageos-odin-3-retroid-3746000/", 2)
+        for it in (nine, aa):
+            it.primary_links = {RPDUO_URL}
+        cl = self.cluster([nine, aa])
+        poster.pick_representative(cl, self.cfg, True, "ua")
+        self.assertEqual(cl.post_url, nine.url)
+
+    def test_official_page_when_no_major_outlet_covers_it(self) -> None:
+        blog = self.prim("keyword-android", GEMINI_AGENT_BLOG, self.BLOG_URL, hours_ago=4)
+        dl = self.prim("droidlife", GEMINI_AGENT_DL, "https://www.droid-life.com/2026/12/14/gemini-agent-free/", 3)
+        gsm = self.prim("gsmarena", "Google launches Gemini Agent for everyone", "https://www.gsmarena.com/gemini_agent-news-1.php", 3)
+        cl = self.cluster([blog, dl, gsm])
+        poster.pick_representative(cl, self.cfg, False, "ua")
+        self.assertEqual(cl.post_url, self.BLOG_URL)
+        self.assertEqual(cl.link_why, "")
+        # A penalised major-outlet headline (rumor) does not beat the official page.
+        rumor = self.prim("9to5google", "Google could soon launch a Gemini Agent, leak suggests", "https://9to5google.com/x-rumor/", 5)
+        self.assertIn("rumor", rumor.flags)
+        cl = self.cluster([blog, rumor])
+        poster.pick_representative(cl, self.cfg, False, "ua")
+        self.assertEqual(cl.post_url, self.BLOG_URL)
+
+    def test_switch_off_restores_the_old_order(self) -> None:
+        self.cfg["link_choice"] = {"prefer_outlet_over_official": False}
+        blog = self.prim("keyword-android", GEMINI_AGENT_BLOG, self.BLOG_URL, hours_ago=4)
+        aa = self.prim("androidauthority-news", GEMINI_AGENT_AA, "https://www.androidauthority.com/google-gemini-agent-launch-3746276/", 3)
+        cl = self.cluster([blog, aa])
+        poster.pick_representative(cl, self.cfg, False, "ua")
+        self.assertEqual(cl.post_url, self.BLOG_URL)
+
+    def test_primary_attach_prefers_an_outlet_original_over_blog_google(self) -> None:
+        pa = self.prim("phonearena", "Google Gemini agent briefing calls checkout errands free launch",
+                       "https://phonearena.com/news/gemini-agent-briefing-calls-checkout-errands_id1", hours_ago=3)
+        ah = self.prim("androidheadlines", "Gemini agent free launch errands for everyone",
+                       "https://androidheadlines.com/2026/12/gemini-agent-errands.html", hours_ago=2)
+        blog = self.prim("keyword-android", "Gemini agent briefing calls checkout errands free launch today",
+                         "https://blog.google/products/gemini/gemini-agent-briefing-calls-checkout-errands", hours_ago=5)
+        aa = self.prim("androidauthority-news", "Gemini agent errands free launch briefing",
+                       "https://www.androidauthority.com/gemini-agent-errands-free-launch-briefing-1", hours_ago=4)
+        cl = poster.Cluster(items=[pa, ah])
+        poster.score_cluster(cl, self.cfg, self.now)
+        poster.SIM_REF[:] = [poster.prepare([pa, ah, blog, aa] + self.fillers(), self.cfg)]
+        self.assertTrue(poster.attach_primary_original(cl, self.cfg, [blog, aa]))
+        self.assertEqual(cl.post_url, aa.url)
+        # With only the official candidate it still attaches the official one.
+        cl = poster.Cluster(items=[pa, ah])
+        poster.score_cluster(cl, self.cfg, self.now)
+        self.assertTrue(poster.attach_primary_original(cl, self.cfg, [blog]))
+        self.assertEqual(cl.post_url, blog.url)
+
+    def test_config(self) -> None:
+        self.assertTrue(self.cfg["link_choice"]["prefer_outlet_over_official"])
+        self.assertEqual(self.cfg["link_choice"]["outlet_min_priority"], 2)

@@ -234,6 +234,13 @@ _WEAK_HEADLINE_SURFACES = (
     "missing", "missed", "miss",
     "part", "parts",
     "support", "supports", "supported",
+    # Idioms (2026-12-15): "lays the groundwork", "paves the way", "long-awaited"
+    # describe any story. After 1+18+beta was fixed, c199 ("Android 18 Beta 1
+    # lays the groundwork for rival AI assistants ...") still matched our post
+    # 49920038 ("Android 18 Beta 1 is laying the groundwork for AV2 video
+    # support") on groundwork+lay plus version noise.
+    "lay", "lays", "laying", "groundwork", "pave", "paves", "paving",
+    "long", "awaited",
 )
 WEAK_STEMS = frozenset(stem(w) for w in _WEAK_HEADLINE_SURFACES)
 
@@ -251,6 +258,17 @@ _HARDWARE_HEADLINE_SURFACES = (
     "price", "prices", "pricing",
 )
 HARDWARE_STEMS = frozenset(stem(w) for w in _HARDWARE_HEADLINE_SURFACES)
+
+# Release-stage words. With bare numbers and version codes (18, 9.5, qpr3) they
+# say which build a headline is about, not which story: "Android 18 Beta 1
+# lays the groundwork for rival AI assistants" and "Android 18 Beta 1 makes it
+# clearer which apps cannot see your precise location" share only 1, 18 and
+# beta (Mistake Not 2026-12-15, cluster c199 vs post 49952552). They may
+# support a rare-stem match but never make one on their own.
+_VERSION_NOISE_SURFACES = (
+    "beta", "betas", "alpha", "alphas", "canary", "canaries", "preview", "previews", "stable",
+)
+VERSION_NOISE_STEMS = frozenset(stem(w) for w in _VERSION_NOISE_SURFACES)
 
 # Canonical brand families for the rare-stem conflict guard. A headline
 # that names Xiaomi is not the same story as one that names iPhone/Oppo,
@@ -301,6 +319,12 @@ def title_brand_conflict(a: str, b: str) -> bool:
 def _number_stem(tok: str) -> bool:
     """Bare numbers and numeric specs (18, 11, 9.5, 200mp), not model codes (s26)."""
     return bool(tok) and (tok[0].isdigit() or bool(VERSION_RE.match(tok)))
+
+
+def is_version_noise(tok: str) -> bool:
+    """A number, version code (9.5, qpr3, dp2) or release-stage word (beta,
+    alpha, canary, preview, stable). Android and One UI are already generic."""
+    return _number_stem(tok) or tok in VERSION_NOISE_STEMS
 
 
 # Product-line anchors. A strong entity is an anchor plus the model words /
@@ -490,6 +514,9 @@ class Cluster:
     # Set when the cited primary page was skipped because only a page-template
     # title could be read (see parse_page_title): appended to a no-link drop.
     title_note: str = ""
+    # Set when a major outlet's article was linked instead of the official or
+    # cited primary page (pick_representative, 2026-12-15): logged under the post.
+    link_why: str = ""
 
     @property
     def first_published(self) -> datetime:
@@ -1452,8 +1479,11 @@ def attach_primary_original(cl: Cluster, cfg: dict, pool: list[Item]) -> bool:
         ctoks = _attach_tokens(c, sim, df_cap)
         for m, mtoks in member_toks:
             shared = ctoks & mtoks
+            # 2026-12-15: an outlet original beats an official one (blog.google is
+            # a primary_outlets source); the official page only when no outlet matches.
             if len(shared) >= min_shared and (
-                    best is None or (len(shared), -c.published.timestamp()) > (len(best[2]), -best[1].published.timestamp())):
+                    best is None or (not c.official, len(shared), -c.published.timestamp())
+                    > (not best[1].official, len(best[2]), -best[1].published.timestamp())):
                 best = (len(shared), c, shared, m)
     if not best:
         return False
@@ -1478,6 +1508,31 @@ def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
     pen_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
     postable = [i for i in cl.items if i.role == "post" and i.relevant]
     cited = Counter(l for i in cl.items for l in i.primary_links)
+    # 2026-12-15 (Mistake Not): a major outlet's article beats the official or
+    # cited primary page. blog.google posts have an all-time median score of 3.5
+    # (n=6); the LineageOS wiki link scored 7 vs 29 for 9to5Google's article on
+    # the same story. Major = a role: post, non-official source with priority
+    # >= link_choice.outlet_min_priority (9to5Google, Android Authority, Android
+    # Police, The Verge, Ars Technica) and no penalty. The official page is used
+    # only when no such article is in the cluster.
+    lc = cfg.get("link_choice") or {}
+    if lc.get("prefer_outlet_over_official"):
+        min_pri = int(lc.get("outlet_min_priority") or 2)
+        major = [i for i in postable if not i.official and i.priority >= min_pri
+                 and not any(pen_pts.get(k, 0) < 0 for k in i.flags if not k.startswith("_"))]
+        offi_any = any(i.official for i in postable) or any(l in OFFICIAL_INDEX for l in cited)
+        cited_any = bool(cited) and cited.most_common(1)[0][1] >= int(cfg.get("primary_min_citations") or 2)
+        if major and (offi_any or cited_any):
+            sim = SIM_REF[0] if SIM_REF else None
+            def central_m(i: Item) -> float:
+                if not sim or len(cl.items) < 3:
+                    return 0.0
+                return round(sum(sim.score(i, o)[0] for o in cl.items if o is not i) / (len(cl.items) - 1), 1)
+            cl.rep = min(major, key=lambda i: (-min(i.priority, 2), -central_m(i), i.published))
+            cl.post_url, cl.post_title = cl.rep.url, cl.rep.title
+            skipped = "official page" if offi_any else "cited primary page"
+            cl.link_why = f"outlet article {cl.rep.source_id} preferred over the {skipped}"
+            return
     min_cites = int(cfg.get("primary_min_citations") or 2)
     # Official candidates: official items in the cluster, plus official-feed
     # posts that cluster members link to. Most-cited wins, then earliest.
@@ -1947,6 +2002,7 @@ def rare_stems(title: str) -> set[str]:
 
 LEAD_WINDOW = 3          # rare stems that count as a headline's lead subject
 MIN_STEM_MATCH = 3       # a match on exactly this many shared stems needs a shared lead
+VERSION_ONLY_OWN_MAX = 0  # a version-noise-only match needs one headline with no rare stem of its own (a bare release headline)
 
 
 def lead_stems(title: str) -> list[str]:
@@ -1979,6 +2035,22 @@ def rare_stem_overlap(a: str, b: str) -> set[str]:
     shared = rare_stems(a) & rare_stems(b)
     if not shared:
         return set()
+    # Version noise (numbers, version codes, beta/alpha/canary/preview/stable)
+    # is not a subject. A match on version noise alone holds only when one
+    # headline is a bare release headline with no rare stem of its own
+    # (VERSION_ONLY_OWN_MAX): "Google rolling out Android 18 Beta 1 for Pixel"
+    # is the same story as "Android 18 Beta 1 is available for Pixel phones
+    # months early". When both headlines carry a subject of their own they are
+    # different stories: 2026-12-15, "Android 18 Beta 1 lays the groundwork for
+    # rival AI assistants ..." (c199) was dropped against "Android 18 Beta 1
+    # makes it clearer which apps cannot see your precise location" (post
+    # 49952552) on 1+18+beta, and would next have hit "... groundwork for AV2
+    # video support" (49920038). 18+location (same story) still matches.
+    if not {s for s in shared if not is_version_noise(s)}:
+        own_a = {s for s in rare_stems(a) - shared if not is_version_noise(s)}
+        own_b = {s for s in rare_stems(b) - shared if not is_version_noise(s)}
+        if len(own_a) > VERSION_ONLY_OWN_MAX and len(own_b) > VERSION_ONLY_OWN_MAX:
+            return set()
     # The bare 3-stem match is the weakest evidence: no 5+ character word is
     # required. It holds only when the shared words lead BOTH headlines. A
     # product name leading one headline and tacked on as a feature in the
@@ -2044,6 +2116,98 @@ def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float,
         r, s, why = hit
         return (f"already in !android (post {r.get('id')}): same story sim {s:.2f} {why}, "
                 f"'{r['title'][:70]}' by {r['by']}")
+    return None
+
+
+# Product anchors for human_entity_hit: a new product is often named as anchor +
+# one word ("Gemini agent"). Company names are not anchors ("Samsung expands",
+# "Google built" are verbs, not products).
+_ENTITY_ANCHOR_SURFACES = ("gemini", "pixel", "galaxy", "android", "youtube", "whatsapp", "fitbit")
+ENTITY_ANCHOR_STEMS = frozenset(stem(w) for w in _ENTITY_ANCHOR_SURFACES)
+# Established product names that recur across unrelated stories, and filler
+# that follows a brand without naming a product ("Pixel owners", "Pixel-style").
+_ENTITY_ESTABLISHED = (
+    "android auto", "android studio", "android developer", "android developers", "android security",
+    "android earthquake", "android tv", "android xr", "pixel launcher", "pixel screenshots", "pixel weather",
+    "pixel recorder", "pixel drop", "pixel bulletin", "galaxy ring", "galaxy unpacked", "galaxy smarttag",
+    "gemini live", "gemini nano", "gemini advanced", "gemini intelligence", "youtube music", "youtube premium",
+    "youtube shorts", "youtube kids",
+)
+_ENTITY_FILLER = (
+    "owner", "owners", "fan", "fans", "style", "like", "lineup", "family", "ecosystem", "team",
+    "maker", "makers", "sale", "deal", "deals", "leak", "leaks", "rumor", "rumors", "review",
+    "problem", "problems", "issue", "issues", "bug", "bugs", "fix", "fixes", "december", "january",
+)
+ENTITY_ESTABLISHED = frozenset(tuple(tokens(n)[:2]) for n in _ENTITY_ESTABLISHED if len(tokens(n)) >= 2)
+ENTITY_FILLER_STEMS = frozenset(stem(w) for w in _ENTITY_FILLER)
+
+
+def anchored_entities(title: str, df: dict | None = None, df_cap: int = 0) -> set[str]:
+    """Product names written as anchor + one rare word ("Gemini agent",
+    "Gemini's new Agent" after stopwords). The word must be a rare stem
+    (not generic, weak, hardware, version noise, filler or another anchor),
+    alphabetic, 4+ characters, and in at most df_cap articles of the poll's
+    corpus when df is given. Established names that recur in unrelated
+    stories (Android Auto, Gemini Live, ...) and model codes do not count."""
+    toks = tokens(title)
+    out: set[str] = set()
+    for a, b in zip(toks, toks[1:]):
+        if a not in ENTITY_ANCHOR_STEMS or b in ENTITY_ANCHOR_STEMS:
+            continue
+        if (b in GENERIC_STEMS or b in WEAK_STEMS or b in HARDWARE_STEMS or b in ENTITY_FILLER_STEMS
+                or is_version_noise(b) or not b.isalpha() or len(b) < 4 or (a, b) in ENTITY_ESTABLISHED):
+            continue
+        if df is not None and df_cap and df.get(b, 0) > df_cap:
+            continue
+        out.add(f"{a} {b}")
+    return out
+
+
+def human_entity_hit(cl: Cluster, records: list[dict], sim: Any, now: datetime, bot: str,
+                     hours: float, window: timedelta | None = None,
+                     df_frac: float = 0.04, df_min_cap: int = 20) -> str | None:
+    """Skip a cluster when a HUMAN !android post names the same new product
+    (anchored_entities) and was made no more than 'hours' before the story's
+    first article, or any time since (also limited to 'window', the dedupe
+    window).
+
+    2026-12-14: bot post 49955994 "Meet the new Gemini agent" (blog.google,
+    13:45 PST) went up 89 min after human post 49952605 "'Gemini agent' in the
+    Gemini app is a new continuous chat..." (9to5Google). The headlines shared
+    only "agent" as a rare stem (gemini is generic) and token cosine was
+    0.2-0.4, so URL, Jaccard, rare stems and similarity all missed.
+
+    Anchoring on the story start, not the poll time, keeps a late outlet
+    article from reposting the story once the human post is 12 h old (in the
+    168 h replay AA's "Google takes on ChatGPT Dots and Claude Duet with its
+    free Gemini Agent" would otherwise have posted at 00:30 PST 12-15).
+    Version noise never counts (Android 18, One UI 9.5 are not product names)."""
+    if not hours or not records:
+        return None
+    df = getattr(sim, "df", None)
+    n = int(getattr(sim, "n", 0) or 0)
+    df_cap = max(df_min_cap, int(df_frac * n)) if df is not None else 0
+    titles = _cluster_titles(cl)
+    ents: set[str] = set()
+    for t in titles:
+        ents |= anchored_entities(t, df, df_cap)
+    if not ents:
+        return None
+    me = (bot or "").lower()
+    since = cl.first_published - timedelta(hours=hours)
+    if window is not None:
+        since = max(since, now - window)
+    for r in records:
+        by = (r.get("by") or "").lower()
+        if not by or by == me or by.startswith(me + "("):
+            continue
+        when = _record_when(r)
+        if not when or when < since or when > now:
+            continue
+        shared = ents & anchored_entities(r.get("title") or "", df, df_cap)
+        if shared:
+            return (f"already in !android (post {r.get('id')}): human post on {', '.join(sorted(shared))} "
+                    f"({fmt(when)}), '{(r.get('title') or '')[:70]}' by {r.get('by')}")
     return None
 
 
@@ -2123,6 +2287,13 @@ def decide(
     max_age_big = timedelta(hours=float(sched["big_max_age_hours"]))
     min_score = float(cfg["scoring"]["post_min_score"])
     title_thr = float(clu.get("community_title_jaccard") or 0.8)
+    # 2026-12-15: human !android posts naming the same new product (human_entity_hit).
+    human_ent_h = float(clu.get("human_entity_hours") or 0)
+    bot_name = cfg.get("username") or "AndroidNews"
+
+    def comm_hit(c: Cluster) -> str | None:
+        return (community_hit(c, lemmy_records, sim, dedupe_thr, title_thr)
+                or human_entity_hit(c, lemmy_records, sim, now, bot_name, human_ent_h, dedupe_window))
 
     # Topic fatigue: an ordinary story about a product we already posted about
     # in the last N hours loses points (keeps One UI beta day from becoming
@@ -2154,7 +2325,7 @@ def decide(
         if not any(i.relevant for i in cl.items):
             cl.skip = "not Android-related"
             continue
-        hit = community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr) or \
+        hit = comm_hit(cl) or \
             dedupe_hit(cl, posted, sim, dedupe_thr, "we posted")
         if hit:
             cl.skip = hit
@@ -2204,7 +2375,7 @@ def decide(
             cl.skip = no_link_reason(cl)
             continue
         hit = attached_link_hit(cl) or stale_source_hit(cl, retained, now, dedupe_window) or \
-            community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr)
+            comm_hit(cl)
         if hit:
             cl.skip = hit
             continue
@@ -2279,7 +2450,7 @@ def decide(
             c.skip = no_link_reason(c)
             return False
         hit = attached_link_hit(c) or stale_source_hit(c, retained, now, dedupe_window) or \
-            community_hit(c, lemmy_records, sim, dedupe_thr, title_thr)
+            comm_hit(c)
         if hit:
             c.skip = hit
             return False
@@ -2369,6 +2540,8 @@ def describe(cl: Cluster) -> str:
         lines.append(f"       {cl.post_url}")
         if cl.attach_why:
             lines.append(f"       link: {cl.attach_why}")
+        if cl.link_why:
+            lines.append(f"       link: {cl.link_why}")
     else:
         lines.append(f"    skip: {cl.skip}")
     for i in sorted(cl.items, key=lambda x: x.published):
