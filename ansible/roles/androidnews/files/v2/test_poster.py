@@ -3141,3 +3141,137 @@ class PrimaryOriginalAttachTests(PlatformAndAttachCase):
         )
         self.assertNotIn("id185561", poster.url_slug_tokens(self.PA_URL))
         self.assertNotIn("3745931", poster.url_slug_tokens(self.AA_URL))
+
+
+RPDUO_URL = "https://wiki.lineageos.org/devices/RPDuo"
+RPDUO_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8">
+<title>Info about RPDuo | LineageOS Wiki</title></head><body>
+<div class="post-title"><h1 class="post-title-main">Retroid Pocket Duo</h1>
+<h4>codename: RPDuo</h4></div>
+<table><tr><th scope="row">Maintainers</th><td><ul><li>LuK1337</li></ul></td></tr>
+    <tr>
+        <th scope="row">Current version</th>
+        <td>
+            <ul>
+                <li>24.0 (Android 17)</li>
+            </ul>
+        </td>
+    </tr>
+    <tr><th scope="row">Kernel version</th><td><ul><li>6.6</li></ul></td></tr></table>
+</body></html>"""
+RPDUO_TITLE = "LineageOS 24.0 (Android 17) now officially supports the Retroid Pocket Duo"
+
+
+class TemplateTitleTests(PlatformAndAttachCase):
+    """2026-12-15, Mistake Not (Cole spotted it): post 49952553 went out as the
+    raw wiki <title> "Info about RPDuo | LineageOS Wiki". A scraped page title
+    that is a page template is never posted."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._http_get = poster.http_get
+        poster._TITLE_CACHE.clear()
+        self.pages: dict[str, str] = {}
+
+        def fake_get(url, ua, accept=None, timeout=25):
+            if url not in self.pages:
+                raise OSError("no such page")
+            return 200, url, self.pages[url]
+        poster.http_get = fake_get
+
+    def tearDown(self) -> None:
+        poster.http_get = self._http_get
+        poster._TITLE_CACHE.clear()
+
+    def test_template_titles_are_recognised(self) -> None:
+        for t in ("Info about RPDuo | LineageOS Wiki", "Info about Pixel 9 Pro XL", "Install LineageOS | LineageOS Wiki",
+                  "Some page | Example Wiki", "RPDuo", "", "  "):
+            self.assertTrue(poster.is_template_title(t), t)
+        for t in ("LineageOS now officially supports the Odin3 Portal and Retroid Pocket Duo",
+                  "Android 17 QPR1 Beta 3 is out", "Pixel Feature Drop | Google blog post"):
+            self.assertFalse(poster.is_template_title(t), t)
+
+    def test_lineageos_device_page_gets_a_built_title(self) -> None:
+        self.assertEqual(poster.parse_page_title(RPDUO_URL, RPDUO_HTML), RPDUO_TITLE)
+        self.assertEqual(poster.parse_page_title(RPDUO_URL + "/", RPDUO_HTML), RPDUO_TITLE)
+
+    def test_lineageos_page_without_a_version_or_h1_has_no_title(self) -> None:
+        no_ver = RPDUO_HTML.replace("Current version", "Something else")
+        self.assertIsNone(poster.parse_page_title(RPDUO_URL, no_ver))
+        no_h1 = RPDUO_HTML.replace("<h1", "<h2").replace("</h1>", "</h2>")
+        self.assertIsNone(poster.parse_page_title(RPDUO_URL, no_h1))
+        odd = RPDUO_HTML.replace("24.0 (Android 17)", "<b>soon</b> maybe")
+        self.assertIsNone(poster.parse_page_title(RPDUO_URL, odd))
+
+    def test_other_wiki_pages_and_subpages_are_not_built(self) -> None:
+        # Not a device page, and not on the LineageOS wiki: only the template check applies.
+        self.assertIsNone(poster.parse_page_title("https://wiki.lineageos.org/devices/RPDuo/install", RPDUO_HTML))
+        self.assertIsNone(poster.parse_page_title("https://wiki.example.org/devices/RPDuo", RPDUO_HTML))
+
+    def test_normal_page_titles_are_unchanged(self) -> None:
+        page = '<html><head><title>Android 17 QPR1 Beta 3 | Android Developers</title></head></html>'
+        self.assertEqual(poster.parse_page_title("https://developer.android.com/x", page), "Android 17 QPR1 Beta 3")
+        og = '<meta property="og:title" content="Pixel Drop &amp; more"><title>x</title>'
+        self.assertEqual(poster.parse_page_title("https://blog.google/x", og), "Pixel Drop & more")
+        self.assertIsNone(poster.parse_page_title("https://blog.google/x", "<html></html>"))
+
+    def cited_cluster(self, specs):
+        items = []
+        for source_id, title, url, hours in specs:
+            it = self.prim(source_id, title, url, hours_ago=hours)
+            it.primary_links = [RPDUO_URL]
+            items.append(it)
+        cl = poster.Cluster(items=items)
+        poster.score_cluster(cl, self.cfg, self.now)
+        return cl
+
+    def test_cited_device_page_posts_the_built_title(self) -> None:
+        self.pages[RPDUO_URL] = RPDUO_HTML
+        cl = self.cited_cluster([
+            ("9to5google", "LineageOS now officially supports the Odin3 Portal and Retroid Pocket Duo",
+             "https://9to5google.com/2026/12/14/lineageos-odin3-rpduo/", 10),
+            ("androidauthority-news", "LineageOS brings Android 17 to the Odin 3 Portal and Retroid Pocket Duo",
+             "https://www.androidauthority.com/lineageos-odin-3-retroid-3746000/", 2),
+        ])
+        poster.pick_representative(cl, self.cfg, True, "ua")
+        self.assertEqual((cl.post_url, cl.post_title), (RPDUO_URL, RPDUO_TITLE))
+
+    def test_template_only_page_falls_back_to_a_clean_article(self) -> None:
+        self.pages[RPDUO_URL] = RPDUO_HTML.replace("Current version", "Nope")
+        nine = "LineageOS now officially supports the Odin3 Portal and Retroid Pocket Duo"
+        cl = self.cited_cluster([
+            ("9to5google", nine, "https://9to5google.com/2026/12/14/lineageos-odin3-rpduo/", 10),
+            ("androidauthority-news", "LineageOS brings Android 17 to the Odin 3 Portal and Retroid Pocket Duo",
+             "https://www.androidauthority.com/lineageos-odin-3-retroid-3746000/", 2),
+        ])
+        poster.pick_representative(cl, self.cfg, True, "ua")
+        self.assertEqual(cl.post_title, nine)
+        self.assertNotIn("wiki.lineageos.org", cl.post_url)
+        self.assertNotIn("Info about", cl.post_title)
+
+    def test_template_only_page_with_no_clean_article_is_dropped_and_logged(self) -> None:
+        self.pages[RPDUO_URL] = RPDUO_HTML.replace("Current version", "Nope")
+        cl = self.cited_cluster([
+            ("phonearena", "LineageOS now supports the Retroid Pocket Duo",
+             "https://phonearena.com/news/lineageos-retroid-pocket-duo_id186000", 6),
+            ("androidheadlines", "LineageOS Lands on the Retroid Pocket Duo",
+             "https://androidheadlines.com/2026/12/lineageos-retroid-pocket-duo.html", 4),
+        ])
+        poster.pick_representative(cl, self.cfg, True, "ua")
+        self.assertEqual(cl.post_url, "")
+        cl.skip = poster.no_link_reason(cl)
+        self.assertTrue(cl.skip.startswith("no postable link (only corroborating sources"), cl.skip)
+        self.assertIn(RPDUO_URL, cl.skip)
+        self.assertTrue(poster.is_drop(cl))
+        line = poster.describe_drop(cl)
+        self.assertIn("no postable link", line)
+        self.assertNotIn("Info about", line)
+
+    def test_unreachable_page_still_falls_back(self) -> None:
+        cl = self.cited_cluster([
+            ("9to5google", "LineageOS now officially supports the Odin3 Portal",
+             "https://9to5google.com/2026/12/14/lineageos-odin3/", 10),
+        ])
+        cl.items[0].primary_links = [RPDUO_URL]
+        poster.pick_representative(cl, self.cfg, True, "ua")
+        self.assertEqual(cl.post_title, "LineageOS now officially supports the Odin3 Portal")
