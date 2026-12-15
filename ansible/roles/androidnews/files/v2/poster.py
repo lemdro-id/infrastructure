@@ -487,6 +487,9 @@ class Cluster:
     # Set when the postable link is a primary outlet's original that did not join
     # the cluster (see attach_primary_original): a one-line why for poster.log.
     attach_why: str = ""
+    # Set when the cited primary page was skipped because only a page-template
+    # title could be read (see parse_page_title): appended to a no-link drop.
+    title_note: str = ""
 
     @property
     def first_published(self) -> datetime:
@@ -1462,6 +1465,11 @@ def attach_primary_original(cl: Cluster, cfg: dict, pool: list[Item]) -> bool:
     return True
 
 
+def no_link_reason(cl: Cluster) -> str:
+    note = f"; {cl.title_note}" if cl.title_note else ""
+    return f"no postable link (only corroborating sources{note})"
+
+
 def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
                         pool: list[Item] | None = None) -> None:
     """Choose the link to post: official item > cited primary source (if its
@@ -1489,6 +1497,7 @@ def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
                 cl.rep = None
                 cl.post_url, cl.post_title = link, title
                 return
+            cl.title_note = f"cited page {link} has no usable title"
     if not postable:
         cl.rep = None
         if pool:
@@ -1514,18 +1523,62 @@ OFFICIAL_INDEX: dict[str, Item] = {}  # norm_url -> item from an official feed (
 SIM_REF: list = []  # the current Similarity, for representative choice
 
 
+TEMPLATE_TITLE_RES = [
+    re.compile(r"^\s*Info about\b", re.I),             # LineageOS wiki: "Info about RPDuo | LineageOS Wiki"
+    re.compile(r"\|\s*(?:[\w.\-]+\s+){0,3}Wiki\s*$", re.I),  # any "... | Something Wiki" page template
+]
+
+
+def is_template_title(title: str) -> bool:
+    """A scraped page title that is the site's page template, not a headline:
+    "Info about X", "... | Wiki", or a bare codename (one word)."""
+    t = (title or "").strip()
+    if not t or len(t.split()) < 2:
+        return True
+    return any(r.search(t) for r in TEMPLATE_TITLE_RES)
+
+
+def lineageos_device_title(url: str, body: str) -> str | None:
+    """LineageOS wiki device pages (wiki.lineageos.org/devices/<codename>) have
+    only a template <title>. Build a headline from the page's h1 (the device
+    name) and its "Current version" row, or None if either is missing."""
+    u = urllib.parse.urlparse(url)
+    if (u.hostname or "").lower() != "wiki.lineageos.org" or not re.fullmatch(r"/devices/[^/]+/?", u.path or ""):
+        return None
+    h1 = re.search(r"<h1[^>]*>(.*?)</h1>", body, re.I | re.S)
+    ver = re.search(r"Current version</th>\s*<td>\s*<ul>\s*<li>\s*([^<]+?)\s*</li>", body, re.I | re.S)
+    if not h1 or not ver:
+        return None
+    device = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", h1.group(1)))).strip()
+    version = re.sub(r"\s+", " ", html.unescape(ver.group(1))).strip()
+    if not device or not re.fullmatch(r"\d+(?:\.\d+)?(?: \(Android [\w.]+\))?", version):
+        return None
+    return f"LineageOS {version} now officially supports the {device}"
+
+
+def parse_page_title(url: str, body: str) -> str | None:
+    """The headline to post for a cited primary page, or None when only a page
+    template can be read (the caller then falls back to a clean article)."""
+    title = lineageos_device_title(url, body)
+    if title:
+        return title
+    m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', body, re.I) or \
+        re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title', body, re.I) or \
+        re.search(r"<title[^>]*>([^<]+)</title>", body, re.I)
+    if not m:
+        return None
+    title = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()
+    title = re.sub(r"\s+[|\-–]\s+(Google|Samsung|Android Developers|The Keyword|Samsung Global Newsroom).*$", "", title)
+    return None if is_template_title(title) else title
+
+
 def fetch_page_title(url: str, ua: str) -> str | None:
     if url in _TITLE_CACHE:
         return _TITLE_CACHE[url]
     title = None
     try:
         _, _, body = http_get(url, ua, accept="text/html", timeout=8)
-        m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)', body, re.I) or \
-            re.search(r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+property=["\']og:title', body, re.I) or \
-            re.search(r"<title[^>]*>([^<]+)</title>", body, re.I)
-        if m:
-            title = re.sub(r"\s+", " ", html.unescape(m.group(1))).strip()
-            title = re.sub(r"\s+[|\-–]\s+(Google|Samsung|Android Developers|The Keyword|Samsung Global Newsroom).*$", "", title)
+        title = parse_page_title(url, body)
     except Exception:  # noqa: BLE001
         title = None
     _TITLE_CACHE[url] = title
@@ -2148,7 +2201,7 @@ def decide(
     for cl in sorted(big_c, key=lambda c: -c.score):
         pick_representative(cl, cfg, resolve_primary, ua, visible)
         if not cl.post_url:
-            cl.skip = "no postable link (only corroborating sources)"
+            cl.skip = no_link_reason(cl)
             continue
         hit = attached_link_hit(cl) or stale_source_hit(cl, retained, now, dedupe_window) or \
             community_hit(cl, lemmy_records, sim, dedupe_thr, title_thr)
@@ -2223,7 +2276,7 @@ def decide(
         c.skip when they fail."""
         pick_representative(c, cfg, resolve_primary, ua, visible)
         if not c.post_url:
-            c.skip = "no postable link (only corroborating sources)"
+            c.skip = no_link_reason(c)
             return False
         hit = attached_link_hit(c) or stale_source_hit(c, retained, now, dedupe_window) or \
             community_hit(c, lemmy_records, sim, dedupe_thr, title_thr)
