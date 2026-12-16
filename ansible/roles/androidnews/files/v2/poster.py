@@ -748,6 +748,25 @@ def _hedged_debut(title: str, match: re.Match) -> bool:
 # A title framed as a deal does not earn the +1 "price" keyword (2026-12-14:
 # "The Galaxy S26+ is at its cheapest price for months" reached 3.0 that way).
 PRICE_KEYWORD_HIT = re.compile(r"^(?:price|pricing|price hike|costs? \$)$", re.I)
+# 2026-12-16 (Mistake Not): a bare "deal"/"deals" is also a business deal.
+# Android Central's "Samsung could partner with Google to develop its next-gen
+# chips, and the deal could bring serious benefits ..." was excluded (deal, -6).
+# A bare deal counts only with shopping context in the title (price, $, %,
+# off, sale, coupon, discount), and never when the title talks about a
+# partnership, agreement, signing or licensing. The explicit deal phrases
+# (cheapest, all-time low, new low, $N off, % off, flash sale, ...) are
+# unchanged.
+BARE_DEAL_RE = re.compile(r"^deals?$", re.I)
+DEAL_SHOPPING_CONTEXT_RE = re.compile(
+    r"\bpric(?:e|es|ed|ing)\b|\$|%|\boff\b|\bsales?\b|\bcoupons?\b|\bdiscount\w*", re.I)
+DEAL_BUSINESS_RE = re.compile(r"\b(?:partner\w*|agree(?:ment|ments)?|sign(?:s|ed|ing)?|licens\w*)\b", re.I)
+
+
+def bare_deal_is_shopping(title: str) -> bool:
+    """True when a bare "deal" in this title is a shopping deal."""
+    if DEAL_BUSINESS_RE.search(title or ""):
+        return False
+    return bool(DEAL_SHOPPING_CONTEXT_RE.search(title or ""))
 
 # Explainers and how-tos are not privacy news (2026-12-14: Engadget's "What's
 # the difference between malware, spyware and ransomware?" got the privacy +3
@@ -824,6 +843,21 @@ class Classifier:
                     break
         if "privacy" in item.flags and PRIVACY_EXPLAINER_START.search(hay):
             del item.flags["privacy"]
+        # A bare "deal" without shopping context, or about a business deal,
+        # is not a deal. Another deal pattern in the same title still counts.
+        if "deal" in item.flags and BARE_DEAL_RE.match(item.flags["deal"]) and not bare_deal_is_shopping(hay):
+            other = None
+            for p in self.penalty_res.get("deal", []):
+                for m in p.finditer(hay):
+                    if not BARE_DEAL_RE.match(m.group(0)):
+                        other = m.group(0)
+                        break
+                if other:
+                    break
+            if other:
+                item.flags["deal"] = other
+            else:
+                del item.flags["deal"]
         # "memory leak" / "data leak" are not product-rumor leaks.
         if "rumor" in item.flags and RUMOR_LEAK_WORD.search(item.flags["rumor"]) and _leak_hit_is_false_positive(hay):
             del item.flags["rumor"]
@@ -1495,6 +1529,58 @@ def attach_primary_original(cl: Cluster, cfg: dict, pool: list[Item]) -> bool:
     return True
 
 
+def refind_primary_original(cl: Cluster, cfg: dict, pool: list[Item]) -> bool:
+    """2026-12-16 (Mistake Not): a cluster whose only articles are role:
+    corroborate may link a primary outlet's original that is still in the
+    candidate pool but too far away in time to have clustered, when the two
+    are the same story by rare headline stems.
+
+    c168 "Android 18 Could Open Circle to Search and App Control to Rival AI
+    Assistants" (Android Headlines, score 3, 06:38 PST 12-16) was dropped as
+    "no postable link (only corroborating sources)". Android Authority's
+    original "Android 18 Beta 1 lays the groundwork for rival AI assistants
+    ..." (07:00 PST 12-15) was 23.6 h earlier, outside the 6 h clustering
+    window, and #86's attach needs 4 shared distinctive words (they share 3).
+    They share the rare stems rival + assistant (+18).
+
+    Candidates: role post, not official, relevant, priority >= 2 (Android
+    Authority, 9to5Google, Android Police, The Verge, Ars Technica), none of
+    primary_attach.exclude_flags, published from refind_hours (48) before the
+    cluster's first article to primary_attach.after_hours after its last.
+    Same story = rare_stem_overlap (the #88 rules: version noise alone never
+    matches, brand conflicts never match) between the candidate and ONE
+    cluster article. Most shared stems wins, then earliest. The link then
+    goes through the same checks as an attached original."""
+    lc = cfg.get("link_choice") or {}
+    if not lc.get("refind_primary_original", False) or not pool:
+        return False
+    pa = cfg.get("primary_attach") or {}
+    hours = float(lc.get("refind_hours") or 48)
+    after = timedelta(hours=float(pa.get("after_hours") or 6))
+    bad = set(pa.get("exclude_flags") or ())
+    members = {id(i) for i in cl.items}
+    first, last = cl.first_published, cl.last_published
+    best: tuple[int, float, Item, set[str]] | None = None
+    for c in pool:
+        if (id(c) in members or c.role != "post" or c.official or not c.relevant or not c.published
+                or not c.title or not c.url or c.priority < 2 or bad & set(c.flags)):
+            continue
+        if not (first - timedelta(hours=hours) <= c.published <= last + after):
+            continue
+        for m in cl.items:
+            shared = rare_stem_overlap(c.title, m.title)
+            if shared and (best is None or (len(shared), -c.published.timestamp()) > (best[0], -best[1])):
+                best = (len(shared), -c.published.timestamp(), c, shared)
+    if not best:
+        return False
+    c = best[2]
+    cl.rep = c
+    cl.post_url, cl.post_title = c.url, c.title
+    cl.attach_why = (f"primary original {c.source_id} {fmt(c.published)} re-found outside the clustering "
+                     f"window; rare stems {', '.join(sorted(best[3]))}")
+    return True
+
+
 def no_link_reason(cl: Cluster) -> str:
     note = f"; {cl.title_note}" if cl.title_note else ""
     return f"no postable link (only corroborating sources{note})"
@@ -1555,8 +1641,10 @@ def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
             cl.title_note = f"cited page {link} has no usable title"
     if not postable:
         cl.rep = None
+        if pool and attach_primary_original(cl, cfg, pool):
+            return
         if pool:
-            attach_primary_original(cl, cfg, pool)
+            refind_primary_original(cl, cfg, pool)
         return
     # Among clean items from preferred outlets, take the most "central"
     # headline (most similar to the rest of the cluster: the typical framing,

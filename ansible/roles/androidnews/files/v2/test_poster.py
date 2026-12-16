@@ -692,11 +692,15 @@ class FramingTests(PosterTestCase):
             "lowest price of the year on this Pixel",
             "lowest-ever price on this Pixel",
             "Pixel buds are 20% off today",
-            "today's deals on Pixel phones",
-            "a great deal on Pixel phones",
         ]
         for title in deals:
             self.assertIn("deal", self.flags(title), title)
+        # 2026-12-16: a bare "deal" counts only with shopping context nearby.
+        for title in (
+            "today's deals on Pixel phones",
+            "a great deal on Pixel phones",
+        ):
+            self.assertNotIn("deal", self.flags(title), title)
         for title in (
             "This Pixel is ideal for gaming",
             "Dealing with a Pixel battery bug",
@@ -3081,6 +3085,9 @@ class PrimaryOriginalAttachTests(PlatformAndAttachCase):
         self.assertIn("link: primary original", poster.describe(cl))
 
     def test_unrelated_android_authority_story_is_not_attached(self) -> None:
+        # Attach behaviour only: the 2026-12-16 primary-original re-find is off here
+        # (it is covered by PrimaryOriginalRefindTests).
+        self.cfg.setdefault("link_choice", {})["refind_primary_original"] = False
         other = self.prim("androidauthority-news",
                           "Android 18 Beta 1 makes it clearer which apps cannot see your precise location",
                           "https://www.androidauthority.com/android-18-beta-1-precise-location-3743999/", hours_ago=9)
@@ -3092,6 +3099,9 @@ class PrimaryOriginalAttachTests(PlatformAndAttachCase):
         self.assertEqual(cl.attach_why, "")
 
     def test_non_primary_outlet_and_late_original_are_not_attached(self) -> None:
+        # Attach behaviour only: the 2026-12-16 primary-original re-find is off here
+        # (it is covered by PrimaryOriginalRefindTests).
+        self.cfg.setdefault("link_choice", {})["refind_primary_original"] = False
         # Same story, but from Android Police (not a primary outlet).
         ap = self.prim("androidpolice-news", self.AA_TITLE, self.AA_URL.replace("androidauthority", "androidpolice"), hours_ago=11)
         to_post, clusters = self.poll(self.c093()[1:] + [ap] + self.fillers())
@@ -3113,6 +3123,9 @@ class PrimaryOriginalAttachTests(PlatformAndAttachCase):
         self.assertIn(cl.post_url, {nine.url, self.AA_URL})
 
     def test_single_corroborating_outlet_is_not_attached(self) -> None:
+        # Attach behaviour only: the 2026-12-16 primary-original re-find is off here
+        # (it is covered by PrimaryOriginalRefindTests).
+        self.cfg.setdefault("link_choice", {})["refind_primary_original"] = False
         to_post, clusters = self.poll([self.c093()[0], self.c093()[2]] + self.fillers())
         cl = next(c for c in clusters if any(i.source_id == "androidheadlines" for i in c.items))
         self.assertEqual(cl.attach_why, "")
@@ -3257,6 +3270,9 @@ class TemplateTitleTests(PlatformAndAttachCase):
         self.assertNotIn("Info about", cl.post_title)
 
     def test_template_only_page_with_no_clean_article_is_dropped_and_logged(self) -> None:
+        # Fallback off: since 2026-12-16 x
+        # link instead (see CorroboratingFallbackTests).
+        self.cfg.setdefault("link_choice", {})["refind_primary_original"] = False
         self.pages[RPDUO_URL] = RPDUO_HTML.replace("Current version", "Nope")
         cl = self.cited_cluster([
             ("phonearena", "LineageOS now supports the Retroid Pocket Duo",
@@ -3443,6 +3459,22 @@ class TvHardwareRelevanceTests(PosterTestCase):
             self.assertFalse(self.item(title).relevant, title)
 
 
+class XrRelevanceTests(PosterTestCase):
+    """(c) The Xreal Aura hand-tracking story on 12-14 (4 outlets, score up to 7)
+    was dropped as not Android-related."""
+
+    def test_xr_headsets_are_relevant(self) -> None:
+        for title in XREAL_TITLES + ("Samsung Galaxy XR gets a new update",
+                                     "Android XR adds hand tracking improvements",
+                                     "Android-XR headsets gain eye tracking"):
+            self.assertTrue(self.item(title).relevant, title)
+
+    def test_other_xreal_glasses_and_plain_xr_words_are_not(self) -> None:
+        for title in ("Xreal One Pro glasses get a firmware update",
+                      "Meta's next XR headset leaks in renders"):
+            self.assertFalse(self.item(title).relevant, title)
+
+
 class LinkChoiceOutletFirstTests(PlatformAndAttachCase):
     """Item 4: link a major outlet's article instead of the official or cited
     primary page whenever the cluster has one. blog.google has an all-time
@@ -3550,3 +3582,165 @@ class LinkChoiceOutletFirstTests(PlatformAndAttachCase):
     def test_config(self) -> None:
         self.assertTrue(self.cfg["link_choice"]["prefer_outlet_over_official"])
         self.assertEqual(self.cfg["link_choice"]["outlet_min_priority"], 2)
+
+
+
+# ---------------------------------------------------------------------------
+# PR #90 (Mistake Not, 2026-12-16)
+# ---------------------------------------------------------------------------
+
+CHIPS_DEAL_TITLE = ("Samsung could partner with Google to develop its next-gen chips, and the deal could bring "
+                    "serious benefits to both tech giants")
+C168_TITLE = "Android 18 Could Open Circle to Search and App Control to Rival AI Assistants"
+C168_URL = "https://www.androidheadlines.com/2026/12/android-18-beta-1-rival-ai-assistants-circle-to-search.html"
+C199_AA_TITLE = "Android 18 Beta 1 lays the groundwork for rival AI assistants to get Gemini-like privileges"
+XREAL_TITLES = (
+    "The first Xreal Aura update improves hand tracking, thermals, wired mirror quality, and more",
+    "Xreal Aura addresses hand-tracking and other grievances in its first post-launch update",
+    "XREAL AURA update tackles overheating, hand tracking, and more",
+)
+
+
+class BareDealContextTests(PosterTestCase):
+    """(a) A business "deal" is not a shopping deal: Android Central's chips
+    story (c202) was excluded at -8.5."""
+
+    def test_business_deal_is_not_excluded(self) -> None:
+        it = self.prim_ac()
+        self.assertNotIn("deal", it.flags)
+        cl = self.cluster([it])
+        self.assertNotIn("deal", cl.flags)
+        to_post, clusters = self.poll([it])
+        self.assertFalse((clusters[0].skip or "").startswith("excluded"), self.explain(clusters, to_post))
+
+    def prim_ac(self) -> poster.Item:
+        src = next(s for s in self.cfg["sources"] if s["id"] == "androidcentral")
+        it = poster.make_item(src, CHIPS_DEAL_TITLE,
+                              "https://www.androidcentral.com/apps-software/samsung-could-partner-with-google-to-develop-its-next-gen-chips",
+                              self.now - timedelta(hours=3))
+        self.clf.classify(it)
+        return it
+
+    def test_bare_deal_needs_shopping_context(self) -> None:
+        for title in ("Samsung and Google sign a deal for Tensor chips",
+                      "Google licensing deal brings Gemini to Galaxy phones",
+                      "New agreement: the deal between Nothing and Google",
+                      "Today's Android app deals and freebies: Balatro, more"):
+            self.assertNotIn("deal", self.item(title).flags, title)
+        for title in ("This Razr Fold deal is way too good to miss: $200 off",
+                      "Galaxy S26 FE deal: save 20%",
+                      "Pixel 11 deal drops the price",
+                      "Limited-time sale: the best Galaxy Watch deal",
+                      "Use this coupon for a Pixel deal"):
+            self.assertIn("deal", self.item(title).flags, title)
+
+    def test_real_price_deals_are_still_excluded(self) -> None:
+        for title in ("The Galaxy S26+ is at its cheapest price for months",
+                      "Pixel Watch 5 hits a new all-time low",
+                      "Galaxy Buds 4 Pro are $50 off",
+                      "Deals: Pixel Watch 5 $170 off, Sony 1000XM4C $120 off, more",
+                      "Galaxy S26 FE deal: $150 off at Amazon"):
+            it = self.item(title, "9to5")
+            self.assertIn("deal", it.flags, title)
+            to_post, clusters = self.poll([it])
+            self.assertEqual(to_post, [], title)
+            self.assertTrue((clusters[0].skip or "").startswith("excluded (deal)"), (title, clusters[0].skip))
+
+    def test_other_deal_phrase_still_counts_next_to_a_business_word(self) -> None:
+        # Only the bare word is gated: an explicit phrase keeps the flag.
+        self.assertIn("deal", self.item("Partner stores sell the Pixel 11 at its cheapest price").flags)
+
+
+class PrimaryOriginalRefindTests(PlatformAndAttachCase):
+    """(b) c168 (Android Headlines, score 3, 06:38 PST 12-16) was dropped as
+    "no postable link (only corroborating sources)". AA's original (07:00 PST
+    12-15) was 23.6 h earlier, outside the 6 h clustering window, and shared
+    only 3 distinctive words (attach needs 4)."""
+
+    AA_TITLE = C199_AA_TITLE
+    AA_URL = "https://www.androidauthority.com/android-18-beta-1-ai-assistant-roles-apk-teardown-3746753/"
+
+    def c168(self, hours_ago: float = 2) -> poster.Item:
+        return self.prim("androidheadlines", C168_TITLE, C168_URL, hours_ago=hours_ago)
+
+    def aa(self, hours_ago: float = 25.6) -> poster.Item:
+        return self.prim("androidauthority-news", self.AA_TITLE, self.AA_URL, hours_ago=hours_ago)
+
+    def cluster_of(self, clusters, it):
+        return next(c for c in clusters if it in c.items)
+
+    def test_c168_links_the_aged_out_android_authority_original(self) -> None:
+        ah, aa = self.c168(), self.aa()
+        self.assertEqual(ah.role, "corroborate")
+        to_post, clusters = self.poll([ah, aa] + self.fillers())
+        cl = self.cluster_of(clusters, ah)
+        self.assertNotIn(aa, cl.items)  # did not cluster: too far apart
+        self.assertGreaterEqual(cl.score, 3.0, cl.breakdown)
+        self.assertIn(cl, to_post, self.explain(clusters, to_post))
+        self.assertEqual(cl.post_url, self.AA_URL)
+        self.assertEqual(cl.post_title, self.AA_TITLE)
+        self.assertIn("re-found outside the clustering window", cl.attach_why)
+        self.assertIn("assistant", cl.attach_why)
+
+    def test_without_the_original_it_is_still_dropped(self) -> None:
+        ah = self.c168()
+        to_post, clusters = self.poll([ah] + self.fillers())
+        cl = self.cluster_of(clusters, ah)
+        self.assertEqual(to_post, [])
+        self.assertEqual(cl.skip, "no postable link (only corroborating sources)")
+
+    def test_switch_off_drops_it_as_before(self) -> None:
+        self.cfg["link_choice"]["refind_primary_original"] = False
+        ah = self.c168()
+        to_post, clusters = self.poll([ah, self.aa()] + self.fillers())
+        self.assertEqual(self.cluster_of(clusters, ah).skip, "no postable link (only corroborating sources)")
+
+    def test_unrelated_or_too_old_original_is_not_used(self) -> None:
+        ah = self.c168()
+        other = self.prim("androidauthority-news",
+                          "Android 18 Beta 1 makes it clearer which apps cannot see your precise location",
+                          "https://www.androidauthority.com/android-18-beta-1-precise-location-3743999/", hours_ago=20)
+        to_post, clusters = self.poll([ah, other] + self.fillers())
+        self.assertEqual(self.cluster_of(clusters, ah).skip, "no postable link (only corroborating sources)")
+        # Same story, but more than 48 h before the cluster.
+        to_post, clusters = self.poll([ah, self.aa(hours_ago=2 + 49)] + self.fillers())
+        self.assertEqual(self.cluster_of(clusters, ah).skip, "no postable link (only corroborating sources)")
+
+    def test_version_noise_alone_does_not_refind(self) -> None:
+        ah = self.prim("androidheadlines", "Android 18 Beta 1 could change how apps share files",
+                       "https://www.androidheadlines.com/2026/12/android-18-beta-1-file-sharing.html", hours_ago=2)
+        aa = self.prim("androidauthority-news", "Android 18 Beta 1 brings a new battery widget to Pixel",
+                       "https://www.androidauthority.com/android-18-beta-1-battery-widget-1/", hours_ago=20)
+        cl = poster.Cluster(items=[ah])
+        poster.score_cluster(cl, self.cfg, self.now)
+        self.assertFalse(poster.refind_primary_original(cl, self.cfg, [ah, aa] + self.fillers()))
+
+    def test_existing_post_and_human_post_dedupe_run_first(self) -> None:
+        ah, aa = self.c168(), self.aa()
+        # A human already posted the AA original.
+        human = self.record(self.AA_TITLE, by="baatliwala", post_id=50099003, url=self.AA_URL)
+        to_post, clusters = self.poll([ah, aa] + self.fillers(), lemmy=[human])
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertTrue((self.cluster_of(clusters, ah).skip or "").startswith("already in !android"))
+        # We already posted c199 ourselves.
+        ours = dict(human, by="AndroidNews(v2)", source="v2", posted_at=human["when"], id=8)
+        to_post, clusters = self.poll([ah, aa] + self.fillers(), posted=[ours])
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        cl = self.cluster_of(clusters, ah)
+        self.assertTrue((cl.skip or "").startswith(("duplicate", "same story")), cl.skip)
+
+    def test_refound_link_is_checked_against_our_posts(self) -> None:
+        # The re-found URL is one of our earlier posts' cluster URLs, under an unrelated headline.
+        ah, aa = self.c168(), self.aa()
+        ours = self.record("Some earlier headline about something else entirely", by="AndroidNews(v2)")
+        old_when = (self.now - timedelta(hours=5)).isoformat()
+        ours.update(source="v2", posted_at=old_when, when=old_when, norm_url="https://example.com/other",
+                    cluster_urls=[poster.normalize_url(self.AA_URL)])
+        to_post, clusters = self.poll([ah, aa] + self.fillers(), posted=[ours])
+        cl = self.cluster_of(clusters, ah)
+        self.assertNotIn(cl, to_post)
+        self.assertTrue((cl.skip or "").startswith("duplicate url"), cl.skip)
+
+    def test_config(self) -> None:
+        self.assertTrue(self.cfg["link_choice"]["refind_primary_original"])
+        self.assertEqual(self.cfg["link_choice"]["refind_hours"], 48)

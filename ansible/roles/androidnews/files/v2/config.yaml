@@ -79,6 +79,11 @@ drop_log:
 link_choice:
   prefer_outlet_over_official: true
   outlet_min_priority: 2
+  # 2026-12-16: a cluster of only corroborate-role articles with no attachable
+  # primary original may link a primary original from up to refind_hours earlier
+  # that is the same story by rare headline stems (poster.refind_primary_original).
+  refind_primary_original: true
+  refind_hours: 48
 
 primary_min_citations: 2       # outlets citing the same official page before we link that page instead
 primary_link_domains:          # outbound links to these count as "the primary source" (layer 1)
@@ -285,6 +290,9 @@ filters:
     # TV hardware (2026-12-15): NVIDIA Shield, Chromecast, onn. Google TV boxes. "Shield"
     # alone is an ordinary word, so it counts only as NVIDIA Shield or Shield TV/Pro.
     - '\b(nvidia[ -]shield|shield[ -](tv|pro|android tv)|chromecast|onn\.?[ -](4k|google tv|tv box))\b'
+    # XR headsets (2026-12-16): Android XR, Galaxy XR, Xreal Aura (the Xreal Aura
+    # hand-tracking story on 12-14 scored up to 7 across 4 outlets, not Android).
+    - '\b(android[ -]xr|galaxy[ -]xr|xreal[ -]aura)\b'
   # Google's own consumer apps/services: relevant unless an exclude below also
   # matches (keeps out Search ads/business, Chrome desktop, Windows/iOS-only).
   include_unless_excluded:
