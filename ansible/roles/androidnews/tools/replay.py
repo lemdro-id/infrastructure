@@ -44,6 +44,18 @@ def v1_cap_skips(path: Path) -> set[str]:
     return {P.normalize_url(m.group(1)) for m in re.finditer(r"daily cap reached[^\n]*\n\s+(https?://\S+)", txt)}
 
 
+def human_records_at(human_recs: list[dict], t: datetime, window: timedelta) -> list[dict]:
+    """Human !android posts a live poll at t would have read: published in
+    [t - window, t]. Mirrors Lemmy.recent_posts, which stops at the first post
+    older than its cutoff (published < t - window is dropped)."""
+    out = []
+    for r in human_recs:
+        when = P.parse_dt(r["when"])
+        if when is not None and t - window <= when <= t:
+            out.append(r)
+    return out
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=str(HERE / "config.yaml"))
@@ -66,6 +78,7 @@ def main() -> int:
     human = [e for e in raw if ((e.get("creator") or {}).get("name") or "") != (cfg.get("username") or "AndroidNews")]
     human_recs = P.lemmy_post_records(human)
 
+    human_window = timedelta(hours=float(cfg["schedule"]["dedupe_hours"]))
     end = real_now.replace(second=0, microsecond=0)
     end -= timedelta(minutes=end.minute % int(args.poll))
     start = end - timedelta(hours=args.hours)
@@ -76,7 +89,11 @@ def main() -> int:
     polls = 0
     while t <= end:
         polls += 1
-        recs = [r for r in human_recs if P.parse_dt(r["when"]) <= t]
+        # Same window as live (poster.main: recent_posts(community, dedupe_hours)):
+        # a poll only sees !android posts from the last dedupe_hours (48).
+        # Before, every human post older than the poll was fed, so posts 48h+
+        # old could block stories live would never have deduped against.
+        recs = human_records_at(human_recs, t, human_window)
         P.prune_state(state, t, float(cfg["schedule"]["dedupe_hours"]))
         to_post, clusters = P.decide(items, cfg, state, recs, t, sim, resolve_primary=True)
         queued = [c for c in clusters if c.skip and c.skip.startswith("queued")]
