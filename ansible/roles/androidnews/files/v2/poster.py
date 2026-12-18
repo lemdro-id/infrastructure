@@ -23,8 +23,11 @@ What changed from v1:
     stems (3+ shared, or 2+ with one distinctive stem of 5+ characters), against
     our own state and against recent !android posts (human and bot). Generic
     leftovers (important, missing, part, support) are ignored, so 11+important
-    does not match. A model number plus a generic hardware word (18+camera) is
-    not enough unless the titles share a brand family, and titles that name
+    does not match. A match made only of news boilerplate (leak, reveal,
+    rumor, spec, tip, price) and single digits is not a story, so leak+reveal
+    does not match; those words still count when a real subject is shared.
+    A model number plus a generic hardware word (18+camera) is not enough
+    unless the titles share a brand family, and titles that name
     disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match. A BIG
     cluster, or one whose headline says rollout, launch, or official, is not
     a similarity-duplicate of an earlier preview, leak, teardown, first look,
@@ -258,6 +261,25 @@ _HARDWARE_HEADLINE_SURFACES = (
     "price", "prices", "pricing",
 )
 HARDWARE_STEMS = frozenset(stem(w) for w in _HARDWARE_HEADLINE_SURFACES)
+
+# News boilerplate. These words stay in rare_stems so a real subject can still
+# match with them ("S27" + prices + leak is one price leak). A match made of
+# ONLY these words, plus single digits, is not a story.
+# 2026-12-18: "nubia Z90 leak reveals colors" matched the Razr Flex 27 human
+# post on leak+reveal, and a Razr Flex 27 US price headline matched
+# "Snapdragon 8 Elite Gen 6 prices leak" on 8+leak+pric. update/launch/report
+# are already stopwords; beta is version noise. Single digits stay rare stems
+# (Nano Banana 3, Android 18 Beta 1) and still count when a real subject is
+# shared; they do not complete a boilerplate-only match.
+_NEWS_BOILERPLATE_SURFACES = (
+    "leak", "leaks", "leaked", "leaking", "leaker", "leakers",
+    "reveal", "reveals", "revealed", "revealing",
+    "rumor", "rumors", "rumored", "rumour", "rumours", "rumoured",
+    "spec", "specs", "specification", "specifications",
+    "tip", "tips", "tipped", "tipping", "tipster", "tipsters",
+    "price", "prices", "priced", "pricing",
+)
+NEWS_BOILERPLATE_STEMS = frozenset(stem(w) for w in _NEWS_BOILERPLATE_SURFACES)
 
 # Release-stage words. With bare numbers and version codes (18, 9.5, qpr3) they
 # say which build a headline is about, not which story: "Android 18 Beta 1
@@ -716,11 +738,14 @@ RUMOR_LEAK_FALSE_POSITIVE = re.compile(
     re.I,
 )
 # Soft hedges (could soon, reportedly, is working on) still require every
-# title to be rumor-framed. Hard leak terms apply if any title matches, so a
-# second outlet writing the same leak without the word "leak" does not drop
-# the -2.5.
+# title to be rumor-framed. Bare could/may/might are not rumors. Hard leak
+# terms, including "tipped", apply if any title matches, so a second outlet
+# writing the same leak without that word does not drop the -2.5.
+# 2026-12-18: Android Authority's "tipped" Razr Flex headline lost the penalty
+# once GSMArena joined with a cleaner title, because "tipped" was only a soft
+# hedge. It is the same class of word as "rumored".
 HARD_RUMOR_HIT = re.compile(
-    r"\b(?:leak(?:s|ed|er)?|rumou?r(?:ed|s)?|allegedly|unconfirmed|"
+    r"\b(?:leak(?:s|ed|er)?|rumou?r(?:ed|s)?|tipped|allegedly|unconfirmed|"
     r"(?:apk ?)?teardown|renders?|prototype)\b",
     re.I,
 )
@@ -1365,8 +1390,10 @@ def score_cluster(cl: Cluster, cfg: dict, now: datetime, *, apply_solo: bool = T
         (i for i in cl.items if "rumor" in i.flags and HARD_RUMOR_HIT.search(i.flags["rumor"])),
         None,
     )
-    # Soft hedges still need every title. A hard leak term on any title keeps
-    # the penalty even if a second outlet omits the word "leak".
+    # Soft hedges (could soon, reportedly, is working on) still need every
+    # title. Bare could/may/might are unchanged. A hard leak term, including
+    # "tipped", on any title keeps the penalty even if a secondary outlet
+    # writes the same story without that word.
     if hard_rumor_item:
         if "rumor" not in flags:
             flags["rumor"] = hard_rumor_item.flags["rumor"]
@@ -1588,8 +1615,10 @@ def no_link_reason(cl: Cluster) -> str:
 
 def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
                         pool: list[Item] | None = None) -> None:
-    """Choose the link to post: official item > cited primary source (if its
-    page title can be read) > earliest clean item from a good outlet."""
+    """Choose the link to post: a clean major-outlet article over the official
+    or cited page, else the official item, else a cited primary page, else a
+    major outlet over a secondary one (a penalty does not flip that), else
+    the cleanest, most central, earliest headline."""
     sc = cfg["scoring"]
     pen_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
     postable = [i for i in cl.items if i.role == "post" and i.relevant]
@@ -1646,17 +1675,25 @@ def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
         if pool:
             refind_primary_original(cl, cfg, pool)
         return
-    # Among clean items from preferred outlets, take the most "central"
-    # headline (most similar to the rest of the cluster: the typical framing,
-    # not a preview or a side-angle), then the earliest.
+    # A major outlet (priority >= outlet_min_priority) beats a secondary
+    # outlet even when the major headline carries a penalty. 2026-12-18:
+    # GSMArena's clean Razr Flex write-up replaced Android Authority because
+    # a penalty sorted ahead of priority. Within a tier, a clean headline
+    # still wins, then the most "central" one (most similar to the rest of
+    # the cluster: the typical framing, not a preview or a side-angle), then
+    # the earliest.
     sim = SIM_REF[0] if SIM_REF else None
+    major_floor = int(lc.get("outlet_min_priority") or 2)
+
     def central(i: Item) -> float:
         if not sim or len(cl.items) < 3:
             return 0.0
         return round(sum(sim.score(i, o)[0] for o in cl.items if o is not i) / (len(cl.items) - 1), 1)
+
     def key(i: Item) -> tuple:
         pen = sum(pen_pts[k] for k in i.flags if not k.startswith("_"))
-        return (pen < 0, -min(i.priority, 2), -central(i), i.published)
+        secondary = i.priority < major_floor
+        return (secondary, pen < 0, -min(i.priority, major_floor), -central(i), i.published)
     cl.rep = min(postable, key=key)
     cl.post_url, cl.post_title = cl.rep.url, cl.rep.title
 
@@ -2081,9 +2118,11 @@ def rare_stems(title: str) -> set[str]:
     company / product-line words, and weak leftovers (important, missing,
     part, support) are removed too, so two Galaxy Ultra headlines do not
     match on galaxy+ultra alone, and two Pixel 11 headlines do not match
-    on 11+important or 11+support. Hardware nouns (camera, display, screen)
-    stay in this set; rare_stem_overlap decides whether they are enough.
-    A distinctive word plus a number (11+hilight) can still match.
+    on 11+important or 11+support. Hardware nouns (camera, display, screen,
+    price) stay in this set. News boilerplate (leak, reveal, rumor, spec,
+    tip, price) stays too; rare_stem_overlap rejects a match made of only
+    those words and single digits. A distinctive word plus a number
+    (11+hilight) can still match.
     """
     return {t for t in tokens(title) if t not in GENERIC_STEMS and t not in WEAK_STEMS}
 
@@ -2113,15 +2152,25 @@ def rare_stem_overlap(a: str, b: str) -> set[str]:
     Match on 3+ rare stems, or on 2+ when at least one distinctive
     (non-hardware, non-numeric) stem is 5+ characters (developer+address,
     privat+cloud, trad+secret, 11+hilight). Weak leftovers have already
-    been stripped, so 11+important does not match. A number plus a generic
-    hardware word (18+camera) is not enough on its own, but is allowed when
-    the titles share a brand family, so two Xiaomi 18 camera stories still
-    match. Disjoint brand families (Xiaomi vs iPhone/Oppo) never match.
+    been stripped, so 11+important does not match. News boilerplate (leak,
+    reveal, rumor, spec, tip, price) plus single digits is not a match on
+    its own; those words still count beside a real subject. A number plus a
+    generic hardware word (18+camera) is not enough on its own, but is
+    allowed when the titles share a brand family, so two Xiaomi 18 camera
+    stories still match. Disjoint brand families (Xiaomi vs iPhone/Oppo)
+    never match.
     """
     if title_brand_conflict(a, b):
         return set()
     shared = rare_stems(a) & rare_stems(b)
     if not shared:
+        return set()
+    # News boilerplate (leak, reveal, rumor, spec, tip, price) and single
+    # digits do not identify a story. 2026-12-18: nubia "leak reveals" matched
+    # the Razr Flex human post on leak+reveal, and a Razr US price headline
+    # matched a Snapdragon price leak on 8+leak+pric. A real subject still
+    # matches with those words alongside it (S27 + prices + leak).
+    if not any(s not in NEWS_BOILERPLATE_STEMS and not (s.isdigit() and len(s) == 1) for s in shared):
         return set()
     # Version noise (numbers, version codes, beta/alpha/canary/preview/stable)
     # is not a subject. A match on version noise alone holds only when one
