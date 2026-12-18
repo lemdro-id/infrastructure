@@ -3744,3 +3744,227 @@ class PrimaryOriginalRefindTests(PlatformAndAttachCase):
     def test_config(self) -> None:
         self.assertTrue(self.cfg["link_choice"]["refind_primary_original"])
         self.assertEqual(self.cfg["link_choice"]["refind_hours"], 48)
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-18 audit: rumor penalty, major-outlet link, boilerplate stems, promos
+# ---------------------------------------------------------------------------
+
+RAZR_AA_TITLE = ("Motorola Razr Flex 27 tipped to feature an unannounced "
+                 "Snapdragon 8 Gen 5 'Advanced' chip")
+RAZR_AA_URL = "https://www.androidauthority.com/motorola-razr-flex-2027-snapdragon-8-gen-5-advanced-leak-3747988/"
+RAZR_GSM_TITLE = "Motorola Razr Flex 27 to be powered by an upcoming 'advanced' Snapdragon chip"
+RAZR_GSM_URL = "https://www.gsmarena.com/motorola_razr_flex_27_processor_tipped-news-75968.php"
+RAZR_AH_TITLE = "Motorola Razr Flex 27 will use an advanced version of a 1-year-old chip"
+RAZR_AH_URL = "https://www.androidheadlines.com/2026/12/motorola-razr-flex-27-will-use-an-advanced-version-of-a-1-year-old-chip.html"
+RAZR_NINE_TITLE = "Motorola Razr Flex 27 will use an unannounced Snapdragon 8 Gen 5 chip"
+RAZR_NINE_URL = "https://9to5google.com/2026/12/18/motorola-razr-flex-27-snapdragon/"
+
+NUBIA_COLORS = "Nubia Z90 leak reveals colors and a new design ahead of launch"
+RAZR_LEAK_HUMAN = "Motorola Razr Flex 27: Leak reveals everything about the wide-format foldable smartphone"
+RAZR_US_PRICE = "Motorola Razr Flex 27 US price leaks with a Snapdragon 8 onboard"
+SNAPDRAGON_PRICE = "Snapdragon 8 Elite Gen 6 prices leak, suggests it could cost up to $350"
+SLEEP_APNEA_HUMAN = ("New Study Finds Samsung Galaxy Watch Helped Detect Signs of "
+                     "Moderate-to-Severe Sleep Apnea")
+SLEEP_APNEA_OTHER = ("Researchers say a Galaxy Watch can detect moderate and severe "
+                     "sleep apnea")
+
+WALLET_AP_TITLE = "Use the Samsung Wallet app and get a free $20 Samsung Cash Card"
+WALLET_AP_URL = "https://www.androidpolice.com/use-the-samsung-wallet-app-and-get-a-free-20-samsung-cash-card/"
+WALLET_AC_TITLE = "Samsung wants you to use its Wallet app and it's willing to pay you $20"
+WALLET_AC_URL = ("https://www.androidcentral.com/phones/samsung-galaxy/"
+                 "samsung-wants-you-to-use-its-wallet-app-and-its-willing-to-pay-you-usd20")
+BUDS_DEAL_TITLE = "Limited-time deal makes the Pixel Buds Pro 2 a treat"
+
+
+class TippedRumorAndMajorLinkTests(PlatformAndAttachCase):
+    """2026-12-18 cluster c153, post 50130420. Solo Android Authority took the
+    rumor penalty for "tipped" (-4.5 with the single-source extra). Once
+    GSMArena joined with a cleaner headline, the penalty dropped and
+    gsmarena.com beat androidauthority.com, so the cluster posted at 6 BIG."""
+
+    def aa(self, hours_ago: float = 4) -> poster.Item:
+        return self.prim("androidauthority-news", RAZR_AA_TITLE, RAZR_AA_URL, hours_ago)
+
+    def gsm(self, hours_ago: float = 3) -> poster.Item:
+        return self.prim("gsmarena", RAZR_GSM_TITLE, RAZR_GSM_URL, hours_ago)
+
+    def ah(self, hours_ago: float = 2) -> poster.Item:
+        return self.prim("androidheadlines", RAZR_AH_TITLE, RAZR_AH_URL, hours_ago)
+
+    def test_solo_authority_headline_is_a_tipped_rumor(self) -> None:
+        cl = self.cluster([self.aa()])
+        self.assertIn("rumor", cl.flags)
+        self.assertRegex(cl.flags["rumor"], r"(?i)tipped")
+        # 1 outlet (+2) + rumor (-2.5) + single-source extra (-2).
+        self.assertAlmostEqual(cl.score, -2.5, places=2)
+        self.assertFalse(cl.big)
+
+    def test_tipped_survives_a_clean_secondary_headline(self) -> None:
+        aa, gsm, ah = self.aa(), self.gsm(), self.ah()
+        self.assertNotIn("rumor", gsm.flags)
+        self.assertNotIn("rumor", ah.flags)
+        cl = self.cluster([aa, gsm, ah])
+        self.assertEqual(sorted(cl.outlets), ["androidheadlines", "authority-media", "gsmarena"])
+        self.assertIn("rumor", cl.flags)
+        self.assertRegex(cl.flags["rumor"], r"(?i)tipped")
+        # 3 outlets (+6) + rumor (-2.5). Not BIG (rumor_can_be_big is false).
+        self.assertAlmostEqual(cl.score, 3.5, places=2)
+        self.assertFalse(cl.big)
+        poster.pick_representative(cl, self.cfg, False, "ua")
+        self.assertEqual(cl.post_url, RAZR_AA_URL)
+        self.assertNotIn("gsmarena.com", cl.post_url)
+
+    def test_tipped_on_a_secondary_outlet_still_sticks(self) -> None:
+        # Same rule as "leak": any title, not only the major outlet.
+        aa = self.prim("androidauthority-news", RAZR_NINE_TITLE, RAZR_AA_URL, 4)
+        gsm = self.prim("gsmarena", "Motorola Razr Flex 27 tipped to use a Snapdragon 8 chip",
+                        RAZR_GSM_URL, 3)
+        self.assertNotIn("rumor", aa.flags)
+        self.assertIn("rumor", gsm.flags)
+        cl = self.cluster([aa, gsm])
+        self.assertIn("rumor", cl.flags)
+        self.assertAlmostEqual(cl.score, 1.5, places=2)  # 2*2 - 2.5
+
+    def test_clean_major_outlet_still_beats_a_penalized_major(self) -> None:
+        aa = self.aa()
+        nine = self.prim("9to5google", RAZR_NINE_TITLE, RAZR_NINE_URL, 3)
+        gsm = self.gsm()
+        self.assertIn("rumor", aa.flags)
+        self.assertNotIn("rumor", nine.flags)
+        cl = self.cluster([aa, nine, gsm])
+        poster.pick_representative(cl, self.cfg, False, "ua")
+        self.assertEqual(cl.post_url, RAZR_NINE_URL)
+
+    def test_could_soon_and_reportedly_still_need_every_title(self) -> None:
+        # Bare could/may/might and the other soft hedges are unchanged.
+        fact = "WhatsApp is adding eSIM support on Android"
+        for hedge in (
+            "WhatsApp could soon add eSIM support on Android",
+            "WhatsApp reportedly is adding eSIM support on Android",
+            "WhatsApp may soon add eSIM support on Android",
+            "WhatsApp might soon add eSIM support on Android",
+        ):
+            cl = self.cluster([
+                self.prim("androidauthority-news", hedge,
+                          "https://www.androidauthority.com/whatsapp-esim-hedge/", 3),
+                self.prim("gsmarena", fact, "https://www.gsmarena.com/whatsapp_esim-news-1.php", 2),
+            ])
+            self.assertNotIn("rumor", cl.flags, hedge)
+        self.assertNotIn("rumor", self.item("Samsung Galaxy S25 could be banned in the US").flags)
+        self.assertNotIn("rumor", self.item("Pixel may get a new feature").flags)
+
+
+class NewsBoilerplateStemTests(PosterTestCase):
+    """2026-12-18: rare-stem human dedupe collided on leak/reveal and on
+    8+leak+pric. Those words are not a story. Sleep-apnea coverage still is."""
+
+    def test_boilerplate_words_cannot_match_on_their_own(self) -> None:
+        for word in ("leak", "leaks", "leaked", "reveal", "reveals", "revealed",
+                     "rumor", "rumors", "rumour", "spec", "specs", "specification",
+                     "tip", "tipped", "tipster", "price", "prices", "pricing"):
+            self.assertIn(poster.stem(word), poster.NEWS_BOILERPLATE_STEMS, word)
+        # report/launch/update never become rare stems. beta stays version noise.
+        for word in ("report", "launch", "update"):
+            self.assertEqual(poster.rare_stems(word), set(), word)
+        self.assertEqual(poster.rare_stems("beta"), {"beta"})
+        # Single digits stay. Beta 1 and Nano Banana 3 still use them, but a
+        # single digit plus only boilerplate is not a match.
+        self.assertIn("8", poster.rare_stems(SNAPDRAGON_PRICE))
+        self.assertIn("3", poster.lead_stems("Google launches Nano Banana 3"))
+        self.assertEqual(
+            poster.rare_stem_overlap("Leak reveals the price", "Rumored specs tipped the price"),
+            set(),
+        )
+
+    def test_nubia_colors_do_not_match_the_razr_flex_leak(self) -> None:
+        self.assertEqual(poster.rare_stem_overlap(NUBIA_COLORS, RAZR_LEAK_HUMAN), set())
+        self.assertEqual(poster.rare_stem_overlap(RAZR_LEAK_HUMAN, NUBIA_COLORS), set())
+
+    def test_razr_us_price_does_not_match_the_snapdragon_price_leak(self) -> None:
+        self.assertEqual(poster.rare_stem_overlap(RAZR_US_PRICE, SNAPDRAGON_PRICE), set())
+        self.assertEqual(poster.rare_stem_overlap(SNAPDRAGON_PRICE, RAZR_US_PRICE), set())
+        human = self.record(SNAPDRAGON_PRICE, by="Mustachius_Grumpius", post_id=50120533,
+                            url="https://lemdro.id/post/50120533")
+        incoming = poster.Cluster(items=[self.item(RAZR_US_PRICE, "authority-media")])
+        self.assertIsNone(poster.community_hit(incoming, [human], ZeroSim(), 0.5, 0.8))
+
+    def test_sleep_apnea_still_dedupes_against_the_human_post(self) -> None:
+        shared = poster.rare_stem_overlap(SLEEP_APNEA_HUMAN, SLEEP_APNEA_OTHER)
+        self.assertIn("sleep", shared)
+        self.assertIn("apnea", shared)
+        self.assertIn("detect", shared)
+        self.assertLess(poster.title_jaccard(SLEEP_APNEA_HUMAN, SLEEP_APNEA_OTHER), 0.8)
+        human = self.record(SLEEP_APNEA_HUMAN, by="Mustachius_Grumpius", post_id=50091874,
+                            url="https://lemdro.id/post/50091874")
+        incoming = poster.Cluster(items=[self.item(SLEEP_APNEA_OTHER, "authority-media")])
+        hit = poster.community_hit(incoming, [human], ZeroSim(), 0.5, 0.8)
+        self.assertIn("rare stems", hit)
+        self.assertIn("50091874", hit)
+        self.assertIn("apnea", hit)
+
+    def test_a_real_subject_plus_a_leak_word_still_matches(self) -> None:
+        a = "Samsung Galaxy Watch sleep apnea study shows detection in a new paper"
+        b = "Study finds the Galaxy Watch detected moderate sleep apnea"
+        shared = poster.rare_stem_overlap(a, b)
+        self.assertIn("apnea", shared)
+        self.assertIn("sleep", shared)
+        self.assertTrue(shared)
+
+
+class PromoDealExclusionTests(PlatformAndAttachCase):
+    """2026-12-18: the Samsung Wallet cash-card promo (post 50101476) scored
+    4.0 and posted, and PhoneArena's "Limited-time deal" on the Pixel Buds
+    Pro 2 was not a deal (it only stayed out at score 2.0)."""
+
+    def test_wallet_and_buds_promos_are_deals(self) -> None:
+        titles = (
+            WALLET_AP_TITLE,
+            "Use the Samsung Wallet app and get a FREE $20 Samsung cash card",
+            WALLET_AC_TITLE,
+            "Samsung wants you to use its Wallet app and is willing to pay you USD20",
+            "Samsung wants you to use its Wallet app and is willing to pay you $20",
+            BUDS_DEAL_TITLE,
+            "limited time deal makes the Pixel Buds Pro 2 a treat",
+            "Buy a Pixel and get a $25 gift card",
+            "Claim a Samsung Cash Card this week",
+        )
+        for title in titles:
+            self.assertIn("deal", self.item(title).flags, title)
+
+    def test_wallet_cluster_is_hard_excluded(self) -> None:
+        ap = self.prim("androidpolice-news", WALLET_AP_TITLE, WALLET_AP_URL, 2)
+        ac = self.prim("androidcentral", WALLET_AC_TITLE, WALLET_AC_URL, 1)
+        self.assertIn("deal", ap.flags)
+        self.assertIn("deal", ac.flags)
+        cl = self.cluster([ap, ac])
+        self.assertIn("deal", cl.flags)
+        self.assertLess(cl.score, 3.0, cl.breakdown)
+        self.assertFalse(cl.big)
+        to_post, clusters = self.poll([ap, ac])
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        touched = [c for c in clusters if ap in c.items or ac in c.items]
+        self.assertTrue(touched, self.explain(clusters, to_post))
+        for c in touched:
+            self.assertTrue((c.skip or "").startswith("excluded (deal)"), (c.skip, c.breakdown))
+
+    def test_limited_time_buds_deal_is_excluded(self) -> None:
+        it = self.prim("phonearena", BUDS_DEAL_TITLE,
+                       "https://www.phonearena.com/news/pixel-buds-pro-2-limited-time-deal_id1", 2)
+        self.assertRegex(it.flags["deal"], r"(?i)limited[- ]time deal")
+        to_post, clusters = self.poll([it])
+        self.assertEqual(to_post, [])
+        self.assertTrue((clusters[0].skip or "").startswith("excluded (deal)"), clusters[0].skip)
+
+    def test_feature_news_is_not_a_promo(self) -> None:
+        for title in (
+            "Samsung Wallet adds support for gift cards",
+            "Google Wallet can now store a cash card",
+            "Samsung Wallet now lets you store gift cards and a cash card",
+            "Pixel 11 costs $20 more after the price hike",
+            "The update is free for Pixel phones",
+            "Samsung and Google sign a deal for Tensor chips",
+            "Google licensing deal brings Gemini to Galaxy phones",
+            "Pixel 11 camera gets a new low-light mode",
+        ):
+            self.assertNotIn("deal", self.item(title).flags, title)

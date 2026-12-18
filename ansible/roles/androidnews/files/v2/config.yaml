@@ -184,6 +184,18 @@ scoring:
         # (re.I). "new low" does not match hyphenated "new low-light".
         - '\b(?:cheapest|at its cheapest|all[- ]time low|new low(?!-))\b'
         - '\$\d+ off\b'
+        # 2026-12-18: promo slips. "Limited-time deal" is only the bare word
+        # "deal" and has no price/$/%/sale, so the bare-deal gate cleared it
+        # (PhoneArena, Pixel Buds Pro 2). "free $20", "pay you $20", and a
+        # cash/gift card you get or that has a dollar amount never matched
+        # (Samsung Wallet cash-card promo, Android Police + Android Central).
+        # "Wallet adds gift card support" has neither a promo verb nor a
+        # dollar amount, so it stays news. Case-insensitive (re.I).
+        - '\blimited[- ]time deals?\b'
+        - '\bfree\s+\$\d+'
+        - '\bpay you\s+(?:\$|usd\s*)\d+'
+        - '\b(?:get|gets|getting|earn|earns|win|wins|claim|claims|receive|receives|giveaway|bonus|complimentary)\b(?:\s+\S+){0,12}\s+(?:cash|gift)\s+cards?\b'
+        - '\$(?:\d[\d,]*)(?:\s+\S+){0,6}\s+(?:cash|gift)\s+cards?\b'
     sponsored:
       points: -10
       patterns: ['\b(sponsored|partner content|advertorial|presented by|in partnership with)\b', '\(ad\)']
