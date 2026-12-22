@@ -3968,3 +3968,151 @@ class PromoDealExclusionTests(PlatformAndAttachCase):
             "Pixel 11 camera gets a new low-light mode",
         ):
             self.assertNotIn("deal", self.item(title).flags, title)
+
+
+class AntigravityLaunchDedupeTests(PosterTestCase):
+    """2026-12-21: AndroidNews posted the same Antigravity launch twice.
+
+    Post 50287913 at 09:00 PT, cluster c058:
+    "Google releases Antigravity app on Android and iPhone"
+    (9to5Google + Android Authority, score 5.0).
+    Post 50296077 at 11:30 PT, cluster c125:
+    "Google rolls out Antigravity mobile app for Android and iOS"
+    (Android Authority + Android Headlines, score 5.0).
+
+    After generic words are stripped the headlines share only the rare
+    stem "antigravity", so rare-stem dedupe missed. Antigravity is not a
+    named entity, so similarity sat near 0.25. The two Android Authority
+    articles were different URLs (the morning write-up vs the later
+    rollout), so URL dedupe missed too. PR #82 did not exempt the pair:
+    the earlier post is a release, not a preview, and it was only 2.5 h
+    old."""
+
+    RELEASE = "Google releases Antigravity app on Android and iPhone"
+    ROLLOUT = "Google rolls out Antigravity mobile app for Android and iOS"
+    RELEASE_URL = "https://9to5google.com/2026/12/21/google-antigravity-android-iphone/"
+    ROLLOUT_URL = "https://www.androidauthority.com/google-antigravity-mobile-app-3748845/"
+    AH_URL = "https://www.androidheadlines.com/2026/12/google-antigravity-mobile-app-android-ios.html"
+    FIRST_LOOK = "Here's your first look at the Antigravity app on Android and iPhone"
+    LEAK = "Antigravity Android app leak shows the mobile dashboard"
+    FEATURE = "Antigravity adds GitHub code review on Android phones"
+    POST_ID = 50287913
+    # 11:30 PT on 21 Dec 2026, when the second cluster posted.
+    NOW = datetime(2026, 12, 21, 11, 30, tzinfo=poster.PT).astimezone(timezone.utc)
+
+    def release_record(self, title: str | None = None, hours_ago: float = 2.5,
+                       url: str | None = None) -> dict:
+        rec = self.record(title or self.RELEASE, by="AndroidNews", post_id=self.POST_ID,
+                          url=url or self.RELEASE_URL)
+        rec["when"] = (self.NOW - timedelta(hours=hours_ago)).isoformat()
+        rec["posted_at"] = rec["when"]
+        rec["toks"] = poster.tokens(rec["title"])
+        rec["evs"] = sorted(poster.events(rec["title"]))
+        strong, weak = poster.entities(rec["title"])
+        rec["strong"] = sorted(strong)
+        rec["weak"] = sorted(weak)
+        return rec
+
+    def rollout_cluster(self) -> poster.Cluster:
+        items = [
+            self.item(self.ROLLOUT, "authority-media",
+                      published=self.NOW - timedelta(minutes=40), url=self.ROLLOUT_URL),
+            self.item("Google Launches Antigravity App on Android, iOS", "androidheadlines",
+                      published=self.NOW - timedelta(minutes=25), url=self.AH_URL),
+        ]
+        cl = poster.Cluster(items=items)
+        poster.score_cluster(cl, self.cfg, self.NOW)
+        return cl
+
+    def test_the_live_pair_misses_rare_stems_and_similarity(self) -> None:
+        self.assertEqual(poster.rare_stems(self.RELEASE), {"antigravity"})
+        self.assertEqual(poster.rare_stems(self.ROLLOUT), {"antigravity"})
+        self.assertEqual(poster.rare_stem_overlap(self.RELEASE, self.ROLLOUT), set())
+        self.assertLess(poster.title_jaccard(self.RELEASE, self.ROLLOUT), 0.8)
+        self.assertEqual(poster.event_families(self.RELEASE), {"launch"})
+        self.assertEqual(poster.event_families(self.ROLLOUT), {"launch"})
+        self.assertFalse(poster.is_preview_framing(self.RELEASE))
+        self.assertTrue(poster.ROLLOUT_LAUNCH_OFFICIAL_RE.search(self.ROLLOUT))
+        self.assertEqual(poster.launch_stem_overlap(self.ROLLOUT, self.RELEASE), {"antigravity"})
+
+        items = [
+            self.item(self.RELEASE, "9to5", published=self.NOW - timedelta(hours=3),
+                      url=self.RELEASE_URL),
+            self.item(self.ROLLOUT, "authority-media",
+                      published=self.NOW - timedelta(minutes=40), url=self.ROLLOUT_URL),
+        ]
+        sim = poster.prepare(items, self.cfg)
+        score, why = sim.score(items[0], items[1])
+        self.assertLess(score, float(self.cfg["clustering"]["dedupe_threshold"]), why)
+        self.assertIn("ent=0.00", why)
+
+    def test_the_rollout_cluster_is_deduped_against_the_morning_release(self) -> None:
+        cl = self.rollout_cluster()
+        rec = self.release_record()
+        sim = poster.prepare(cl.items, self.cfg)
+        hit = poster.dedupe_hit(cl, [rec], sim, 0.5, "we posted")
+        self.assertIsNotNone(hit)
+        self.assertIn("launch stems", hit)
+        self.assertIn("antigravity", hit)
+        community = poster.community_hit(cl, [rec], sim, 0.5, 0.8)
+        self.assertIsNotNone(community)
+        self.assertIn("launch stems", community)
+        self.assertIn(str(self.POST_ID), community)
+
+        # Different URLs: the later Android Authority article is not the
+        # morning link, which is why URL dedupe did not catch the pair.
+        self.assertNotEqual(poster.normalize_url(self.RELEASE_URL),
+                            poster.normalize_url(self.ROLLOUT_URL))
+
+    def test_a_later_poll_does_not_repost_the_antigravity_launch(self) -> None:
+        release = self.item(self.RELEASE, "9to5",
+                            published=self.NOW - timedelta(hours=3), url=self.RELEASE_URL)
+        rollout = self.item(self.ROLLOUT, "authority-media",
+                            published=self.NOW - timedelta(minutes=40), url=self.ROLLOUT_URL)
+        ah = self.item("Google Launches Antigravity App on Android, iOS", "androidheadlines",
+                       published=self.NOW - timedelta(minutes=25), url=self.AH_URL)
+        rec = self.release_record()
+        rec["cluster_urls"] = [poster.normalize_url(self.RELEASE_URL)]
+        rec["norm_url"] = poster.normalize_url(self.RELEASE_URL)
+        to_post, clusters = self.poll(
+            [release, rollout, ah], posted=[rec], now=self.NOW, lemmy=[rec])
+        why = self.explain(clusters, to_post)
+        self.assertEqual(to_post, [], why)
+        skipped = [c for c in clusters if any("Antigravity" in i.title for i in c.items)
+                   and "rolls out" in c.items[0].title]
+        self.assertTrue(skipped, why)
+        for c in skipped:
+            self.assertTrue(c.skip, why)
+            self.assertIn("launch stems", c.skip, why)
+
+    def test_preview_or_leak_then_rollout_still_posts(self) -> None:
+        cl = self.rollout_cluster()
+        for title in (self.FIRST_LOOK, self.LEAK):
+            self.assertTrue(poster.is_preview_framing(title), title)
+            self.assertEqual(poster.launch_stem_overlap(self.ROLLOUT, title), set(), title)
+            rec = self.release_record(title=title, hours_ago=5,
+                                      url="https://news.example/antigravity-preview")
+            # Similarity would swallow the rollout; PR #82 still lets it through
+            # because the earlier post is a preview or leak.
+            self.assertIsNone(poster.community_hit(cl, [rec], TokSim(tok=0.33), 0.5, 0.8), title)
+            self.assertIsNone(poster.dedupe_hit(cl, [rec], TokSim(tok=0.33), 0.5, "we posted"), title)
+
+    def test_a_later_feature_story_is_not_the_launch(self) -> None:
+        rec = self.release_record()
+        cl = poster.Cluster(items=[
+            self.item(self.FEATURE, "9to5", url="https://news.example/antigravity-review"),
+        ])
+        self.assertNotIn("launch", poster.event_families(self.FEATURE))
+        self.assertEqual(poster.launch_stem_overlap(self.FEATURE, self.RELEASE), set())
+        self.assertIsNone(poster.dedupe_hit(cl, [rec], ZeroSim(), 0.5, "we posted"))
+        self.assertIsNone(poster.community_hit(cl, [rec], ZeroSim(), 0.5, 0.8))
+
+    def test_a_single_non_launch_stem_still_does_not_match(self) -> None:
+        self.assertEqual(
+            poster.rare_stem_overlap("Quark result today", "Quark finding today"),
+            set(),
+        )
+        self.assertEqual(
+            poster.launch_stem_overlap("Quark result today", "Quark finding today"),
+            set(),
+        )
