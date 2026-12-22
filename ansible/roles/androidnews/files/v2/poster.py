@@ -28,11 +28,13 @@ What changed from v1:
     does not match; those words still count when a real subject is shared.
     A model number plus a generic hardware word (18+camera) is not enough
     unless the titles share a brand family, and titles that name
-    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match. A BIG
-    cluster, or one whose headline says rollout, launch, or official, is not
-    a similarity-duplicate of an earlier preview, leak, teardown, first look,
-    or rumor, nor of a post more than 24h older than the cluster's first
-    item, unless the token cosine is at least 0.6.
+    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match. Two
+    launch/release headlines that share a distinctive rare stem (a product
+    name such as Antigravity) are the same story even when that is the only
+    rare stem they share. A BIG cluster, or one whose headline says rollout,
+    launch, or official, is not a similarity-duplicate of an earlier preview,
+    leak, teardown, first look, or rumor, nor of a post more than 24h older
+    than the cluster's first item, unless the token cosine is at least 0.6.
 
 Posts use the original headline and link only. No generated summaries.
 Default is --dry-run. Real posting needs --post and $ANDROIDNEWS_PASSWORD.
@@ -2086,6 +2088,12 @@ def dedupe_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, la
             shown = ", ".join(sorted(shared))
             return (f"same story ({label}: '{r['title'][:70]}' by {r['by']}, "
                     f"rare stems {shown})")
+    for r in records:
+        shared = _launch_stem_hit(titles, r.get("title") or "")
+        if shared:
+            shown = ", ".join(sorted(shared))
+            return (f"same story ({label}: '{r['title'][:70]}' by {r['by']}, "
+                    f"launch stems {shown})")
     hit = _first_similarity_hit(cl, records, sim, thr)
     if hit:
         r, s, why = hit
@@ -2226,12 +2234,60 @@ def _rare_stem_hit(titles: list[str], other: str) -> set[str]:
     return set()
 
 
+def distinctive_story_stems(title: str) -> set[str]:
+    """Rare stems that can name a product on their own.
+
+    Alphabetic, 5+ characters, and not hardware, news boilerplate, or
+    version noise. "antigravity" qualifies; "camera", "leak", and "beta"
+    do not."""
+    return {
+        s for s in rare_stems(title)
+        if s.isalpha() and len(s) >= 5
+        and s not in HARDWARE_STEMS
+        and s not in NEWS_BOILERPLATE_STEMS
+        and not is_version_noise(s)
+    }
+
+
+def launch_stem_overlap(cluster_title: str, record_title: str) -> set[str]:
+    """Shared product stem when both headlines are launch/release coverage.
+
+    Rare-stem dedupe needs 2+ stems, so "Google releases Antigravity app on
+    Android and iPhone" and "Google rolls out Antigravity mobile app for
+    Android and iOS" share only "antigravity" and do not match. Similarity
+    also misses them: Antigravity is not a named entity, Google is a
+    company, and the token cosine sits near 0.46 (sim ~0.25). A later
+    launch/rollout of a product we already posted as released is a
+    duplicate. An earlier preview, leak, teardown, first look, or rumor is
+    not this case; is_rollout_followup still lets the actual ship post."""
+    if not cluster_title or not record_title:
+        return set()
+    if title_brand_conflict(cluster_title, record_title):
+        return set()
+    if is_preview_framing(record_title):
+        return set()
+    if "launch" not in event_families(cluster_title) or "launch" not in event_families(record_title):
+        return set()
+    return distinctive_story_stems(cluster_title) & distinctive_story_stems(record_title)
+
+
+def _launch_stem_hit(titles: list[str], other: str) -> set[str]:
+    if not other:
+        return set()
+    for title in titles:
+        shared = launch_stem_overlap(title, other)
+        if shared:
+            return shared
+    return set()
+
+
 def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, title_thr: float) -> str | None:
     """Skip if any !android post (by anyone, last 48h, human or bot) links to
     one of the cluster's URLs, or its headline matches (normalized-title
-    Jaccard, shared rare stems, or the clustering similarity at the stricter
-    dedupe threshold). The similarity layer lets a rollout follow-up through
-    (is_rollout_followup); the other three checks still block."""
+    Jaccard, shared rare stems, shared launch stems, or the clustering
+    similarity at the stricter dedupe threshold). The similarity layer lets
+    a rollout follow-up through (is_rollout_followup); the other checks
+    still block."""
     keys = {url_key(u) for u in cl.all_urls} - {""}
     for r in records:
         if url_key(r.get("norm_url") or "") in keys:
@@ -2247,6 +2303,12 @@ def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float,
         if shared:
             shown = ", ".join(sorted(shared))
             return (f"already in !android (post {r.get('id')}): rare stems {shown}, "
+                    f"'{r['title'][:70]}' by {r['by']}")
+    for r in records:
+        shared = _launch_stem_hit(titles, r.get("title") or "")
+        if shared:
+            shown = ", ".join(sorted(shared))
+            return (f"already in !android (post {r.get('id')}): launch stems {shown}, "
                     f"'{r['title'][:70]}' by {r['by']}")
     hit = _first_similarity_hit(cl, records, sim, thr)
     if hit:
