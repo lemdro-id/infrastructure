@@ -4272,3 +4272,87 @@ class WeakStemAndModemFalseDedupeTests(PosterTestCase):
         self.assertIsNone(poster.community_hit(incoming, [modem], ZeroSim(), 0.5, 0.8))
         self.assertIsNone(poster.dedupe_hit(incoming, [modem], ZeroSim(), 0.5, "we posted"))
 
+
+class ExynosComponentClusterSplitTests(PosterTestCase):
+    """2026-12-23 live poll after #93: clustering still merged Exynos 2700
+    SoC articles with Exynos Modem 2700 articles. Dedupe then matched the
+    modem headlines against post 50329097 and skipped the whole cluster."""
+
+    def _exynos_items(self) -> list[poster.Item]:
+        rows = (
+            (EXYNOS_SOC_AC, "androidcentral", "https://news.example/exynos-soc-ac", 5.0),
+            (EXYNOS_SOC_AA, "authority-media", "https://news.example/exynos-soc-aa", 4.5),
+            (EXYNOS_SOC_SAMMOBILE, "sammobile", "https://news.example/exynos-soc-sm", 4.0),
+            (EXYNOS_MODEM_AC, "androidcentral", "https://news.example/exynos-modem-ac", 3.5),
+            (EXYNOS_MODEM_GSMARENA, "gsmarena", "https://news.example/exynos-modem-gsma", 3.0),
+        )
+        return [
+            self.item(title, outlet, published=self.now - timedelta(hours=hours), url=url)
+            for title, outlet, url, hours in rows
+        ]
+
+    def _modem_post(self) -> dict:
+        rec = self.record(
+            EXYNOS_MODEM_POST, by="AndroidNews", post_id=50329097,
+            url="https://lemdro.id/post/50329097",
+        )
+        strong, weak = poster.entities(EXYNOS_MODEM_POST)
+        rec["strong"] = sorted(strong)
+        rec["weak"] = sorted(weak)
+        rec["evs"] = sorted(poster.events(EXYNOS_MODEM_POST))
+        rec["posted_at"] = rec["when"]
+        return rec
+
+    def test_mixed_exynos_2700_soc_and_modem_articles_split_into_two_clusters(self) -> None:
+        items = self._exynos_items()
+        sim = poster.prepare(items, self.cfg)
+        soc = next(it for it in items if it.title == EXYNOS_SOC_AC)
+        modem = next(it for it in items if it.title == EXYNOS_MODEM_AC)
+        self.assertTrue(poster.title_component_conflict(soc.title, modem.title))
+        s, why = sim.score(soc, modem)
+        self.assertIn("guard(component-conflict)", why, why)
+        self.assertLess(s, self.cfg["clustering"]["threshold"], f"{s:.3f} {why}")
+        self.assertIsNone(poster._pair_merge_why(
+            soc, modem, timedelta(hours=float(self.cfg["clustering"]["window_hours"])), sim))
+
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        soc_titles = {EXYNOS_SOC_AC, EXYNOS_SOC_AA, EXYNOS_SOC_SAMMOBILE}
+        modem_titles = {EXYNOS_MODEM_AC, EXYNOS_MODEM_GSMARENA}
+        soc_cls = [cl for cl in clusters if any(it.title in soc_titles for it in cl.items)]
+        modem_cls = [cl for cl in clusters if any(it.title in modem_titles for it in cl.items)]
+        self.assertEqual(len(soc_cls), 1, [[it.title for it in cl.items] for cl in clusters])
+        self.assertEqual(len(modem_cls), 1, [[it.title for it in cl.items] for cl in clusters])
+        self.assertIsNot(soc_cls[0], modem_cls[0], "SoC and modem articles merged into one cluster")
+        self.assertEqual({it.title for it in soc_cls[0].items}, soc_titles)
+        self.assertEqual({it.title for it in modem_cls[0].items}, modem_titles)
+
+    def test_modem_post_dedupes_the_modem_cluster_and_the_soc_cluster_posts(self) -> None:
+        items = self._exynos_items()
+        modem = self._modem_post()
+        sim = poster.prepare(items, self.cfg)
+        soc_cluster = poster.Cluster(items=[it for it in items if "Modem" not in it.title])
+        modem_cluster = poster.Cluster(items=[it for it in items if "Modem" in it.title])
+
+        # Real similarity, not ZeroSim: SoC vs the modem post sits above 0.5
+        # unless the component-conflict guard fires.
+        self.assertIsNone(poster.community_hit(soc_cluster, [modem], sim, 0.5, 0.8))
+        self.assertIsNone(poster.dedupe_hit(soc_cluster, [modem], sim, 0.5, "we posted"))
+        modem_hit = poster.dedupe_hit(modem_cluster, [modem], sim, 0.5, "we posted")
+        self.assertIsNotNone(modem_hit)
+        self.assertTrue(
+            "50329097" in modem_hit or "rare stems" in modem_hit,
+            modem_hit,
+        )
+
+        to_post, clusters = self.poll(items, lemmy=[modem], posted=[modem])
+        soc_cls = [cl for cl in clusters if any(it.title == EXYNOS_SOC_AC for it in cl.items)]
+        modem_cls = [cl for cl in clusters if any(it.title == EXYNOS_MODEM_AC for it in cl.items)]
+        self.assertEqual(len(soc_cls), 1, self.explain(clusters, to_post))
+        self.assertEqual(len(modem_cls), 1, self.explain(clusters, to_post))
+        self.assertIsNot(soc_cls[0], modem_cls[0])
+        self.assertTrue(modem_cls[0].skip, self.explain(clusters, to_post))
+        self.assertIn("50329097", modem_cls[0].skip)
+        self.assertFalse(soc_cls[0].skip, self.explain(clusters, to_post))
+        self.assertIn(soc_cls[0], to_post, self.explain(clusters, to_post))
+        self.assertNotIn(modem_cls[0], to_post)
+

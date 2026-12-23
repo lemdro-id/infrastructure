@@ -1101,6 +1101,13 @@ class Similarity:
 
     def _score(self, a: Item | dict, b: Item | dict) -> tuple[float, str]:
         c = self.cfg
+        # A modem-qualified chip and the flagship SoC of the same generation
+        # are different products. They share 2700 / S27 / Exynos and would
+        # otherwise clear the clustering and dedupe similarity thresholds.
+        title_a = a.title if isinstance(a, Item) else (a.get("title") or "")
+        title_b = b.title if isinstance(b, Item) else (b.get("title") or "")
+        if title_component_conflict(title_a, title_b):
+            return 0.0, "guard(component-conflict)"
         la = a.primary_links if isinstance(a, Item) else set(a.get("primary_links") or [])
         lb = b.primary_links if isinstance(b, Item) else set(b.get("primary_links") or [])
         ua = a.norm_url if isinstance(a, Item) else a.get("norm_url", "")
@@ -1175,6 +1182,11 @@ def cluster_items(items: list[Item], sim: Similarity, cfg: dict) -> list[Cluster
                         continue
                 else:
                     s, why = sim.score(it, m)
+                # Pairwise clustering gate: a component-qualified part never
+                # joins the flagship SoC of the same generation, even when
+                # headline similarity would otherwise clear the threshold.
+                if title_component_conflict(it.title, m.title):
+                    continue
                 if s > best_s:
                     best, best_s, best_why = cl, s, why
         if best is not None and best_s >= thr:
@@ -1305,6 +1317,8 @@ def _pair_merge_why(a: Item, b: Item, window: timedelta, sim: Any) -> str | None
     ma, mb = _model_codes(a), _model_codes(b)
     if ma and mb and not (ma & mb):
         return None  # different model numbers (Fold 6 vs Fold 8)
+    if title_component_conflict(a.title, b.title):
+        return None  # modem-qualified chip vs flagship SoC of the same generation
     if sim is not None:
         _, why = sim.score(a, b)
         if "guard(" in why:
@@ -2133,7 +2147,12 @@ def _first_similarity_hit(
     for r in records:
         if is_event_followup(cl_fams, r):
             continue
+        rec_title = r.get("title") or ""
         for it in cl.items:
+            # Similarity must not glue a modem post to an SoC cluster (or the
+            # reverse) after rare stems already refused the match.
+            if title_component_conflict(it.title, rec_title):
+                continue
             s, why = sim.score(it, r)
             if s >= thr and not is_rollout_followup(cl, r, sim, it, why):
                 return r, s, why
