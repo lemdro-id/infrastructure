@@ -4116,3 +4116,159 @@ class AntigravityLaunchDedupeTests(PosterTestCase):
             poster.launch_stem_overlap("Quark result today", "Quark finding today"),
             set(),
         )
+
+
+# Live titles from the 2026-12-22/23 false-dedupe window. The Exynos 2700
+# flagship SoC launch (score 11 BIG, cluster c016) was skipped against post
+# 50329097 on rare stems 2700, s27, upgrad. Three weaker pairs collided on
+# chang+hom, camera+use, and s27+upgrad.
+EXYNOS_MODEM_POST = (
+    "Exynos Modem 2700 revealed, and it could bring big satellite upgrades "
+    "for some Galaxy S27 phones"
+)  # 50329097
+EXYNOS_SOC_AC = (
+    "Samsung's Exynos 2700 is official, and it's promising big upgrades "
+    "for the Galaxy S27"
+)
+EXYNOS_SOC_AA = (
+    "Samsung announces Exynos 2700: Here's what the chip expected in the "
+    "Galaxy S27 brings"
+)
+EXYNOS_SOC_SAMMOBILE = (
+    "Galaxy S27's Exynos 2700 chip goes official with up to 33% more powerful GPU"
+)
+EXYNOS_MODEM_AC = "Samsung's new Exynos Modem 2700 is good news for the Galaxy S27"
+EXYNOS_MODEM_GSMARENA = (
+    "Samsung's Exynos Modem 2700 is bringing AI to Galaxy S27 connectivity"
+)
+GOOGLE_HOME_HOLIDAY = "Google Home Gets Massive Holiday Update With 20+ Changes"
+ANDROID_18_DST_POST = (
+    "Android 18 could notify you about daylight saving time changes back home"
+)  # 50342105
+MOTO_AI_PIN_CAMERA = (
+    "Leaked Motorola Moto AI Pin uses a physical cover to block the camera"
+)
+GRAPHENEOS_CAMERA_POST = (
+    "Motorola phones with GrapheneOS can still use Motorola camera app, "
+    "no alternatives needed"
+)  # 50376095
+S27_OCEAN_MODE = (
+    "Galaxy S27 Ocean Mode Could Be a Big Upgrade for Divers and Snorkelers"
+)
+
+
+class WeakStemAndModemFalseDedupeTests(PosterTestCase):
+    """2026-12-22/23: weak action stems and a modem-qualified chip caused
+    four false rare-stem dedupes, including the Exynos 2700 BIG miss."""
+
+    def test_weak_action_words_are_not_rare_stems(self) -> None:
+        for word in ("upgrade", "upgrades", "upgraded", "upgrading",
+                     "change", "changes", "changed", "changing",
+                     "use", "uses", "using", "used"):
+            self.assertIn(poster.stem(word), poster.WEAK_STEMS, word)
+            self.assertEqual(poster.rare_stems(word), set(), word)
+
+    def test_exynos_2700_soc_does_not_match_the_modem_post(self) -> None:
+        self.assertEqual(
+            poster.rare_stem_overlap(EXYNOS_SOC_AC, EXYNOS_MODEM_POST), set())
+        self.assertEqual(
+            poster.rare_stem_overlap(EXYNOS_MODEM_POST, EXYNOS_SOC_AC), set())
+        self.assertTrue(poster.title_component_conflict(
+            EXYNOS_SOC_AC, EXYNOS_MODEM_POST))
+        modem = self.record(EXYNOS_MODEM_POST, by="AndroidNews", post_id=50329097,
+                            url="https://lemdro.id/post/50329097")
+        cluster = poster.Cluster(items=[
+            self.item(EXYNOS_SOC_AC, "androidcentral",
+                      url="https://news.example/exynos-2700-ac"),
+            self.item(EXYNOS_SOC_AA, "authority-media",
+                      url="https://news.example/exynos-2700-aa"),
+            self.item(EXYNOS_SOC_SAMMOBILE, "sammobile",
+                      url="https://news.example/exynos-2700-sm"),
+        ])
+        self.assertIsNone(poster.community_hit(cluster, [modem], ZeroSim(), 0.5, 0.8))
+        self.assertIsNone(poster.dedupe_hit(cluster, [modem], ZeroSim(), 0.5, "we posted"))
+
+    def test_two_exynos_2700_soc_articles_still_dedupe(self) -> None:
+        shared = poster.rare_stem_overlap(EXYNOS_SOC_AC, EXYNOS_SOC_AA)
+        self.assertIn("2700", shared)
+        self.assertIn("s27", shared)
+        shared = poster.rare_stem_overlap(EXYNOS_SOC_AA, EXYNOS_SOC_SAMMOBILE)
+        self.assertTrue(shared)
+        posted = self.record(EXYNOS_SOC_AA, by="AndroidNews", post_id=50329100,
+                             url="https://news.example/exynos-soc-aa")
+        incoming = poster.Cluster(items=[
+            self.item(EXYNOS_SOC_AC, "androidcentral",
+                      url="https://news.example/exynos-soc-ac"),
+        ])
+        hit = poster.dedupe_hit(incoming, [posted], ZeroSim(), 0.5, "we posted")
+        self.assertIsNotNone(hit)
+        self.assertIn("rare stems", hit)
+        self.assertIn("2700", hit)
+
+    def test_two_exynos_modem_2700_articles_still_dedupe(self) -> None:
+        shared = poster.rare_stem_overlap(EXYNOS_MODEM_POST, EXYNOS_MODEM_AC)
+        self.assertIn("modem", shared)
+        self.assertIn("2700", shared)
+        shared = poster.rare_stem_overlap(EXYNOS_MODEM_AC, EXYNOS_MODEM_GSMARENA)
+        self.assertIn("modem", shared)
+        self.assertIn("2700", shared)
+        posted = self.record(EXYNOS_MODEM_POST, by="AndroidNews", post_id=50329097,
+                             url="https://lemdro.id/post/50329097")
+        incoming = poster.Cluster(items=[
+            self.item(EXYNOS_MODEM_GSMARENA, "gsmarena",
+                      url="https://news.example/exynos-modem-gsma"),
+        ])
+        hit = poster.dedupe_hit(incoming, [posted], ZeroSim(), 0.5, "we posted")
+        self.assertIsNotNone(hit)
+        self.assertIn("rare stems", hit)
+        self.assertIn("modem", hit)
+
+    def test_google_home_holiday_does_not_match_the_android_18_dst_post(self) -> None:
+        self.assertEqual(
+            poster.rare_stem_overlap(GOOGLE_HOME_HOLIDAY, ANDROID_18_DST_POST),
+            set(),
+        )
+        self.assertEqual(
+            poster.rare_stem_overlap(ANDROID_18_DST_POST, GOOGLE_HOME_HOLIDAY),
+            set(),
+        )
+        dst = self.record(ANDROID_18_DST_POST, by="AndroidNews", post_id=50342105,
+                          url="https://lemdro.id/post/50342105")
+        incoming = poster.Cluster(items=[
+            self.item(GOOGLE_HOME_HOLIDAY, "droidlife",
+                      url="https://www.droid-life.com/2026/12/21/google-home-holiday/"),
+        ])
+        self.assertIsNone(poster.community_hit(incoming, [dst], ZeroSim(), 0.5, 0.8))
+
+    def test_moto_ai_pin_camera_cover_does_not_match_grapheneos_camera_app(self) -> None:
+        self.assertEqual(
+            poster.rare_stem_overlap(MOTO_AI_PIN_CAMERA, GRAPHENEOS_CAMERA_POST),
+            set(),
+        )
+        self.assertEqual(
+            poster.rare_stem_overlap(GRAPHENEOS_CAMERA_POST, MOTO_AI_PIN_CAMERA),
+            set(),
+        )
+        graphene = self.record(GRAPHENEOS_CAMERA_POST, by="AndroidNews",
+                               post_id=50376095,
+                               url="https://lemdro.id/post/50376095")
+        incoming = poster.Cluster(items=[
+            self.item(MOTO_AI_PIN_CAMERA, "9to5",
+                      url="https://news.example/moto-ai-pin-camera"),
+        ])
+        self.assertIsNone(poster.community_hit(incoming, [graphene], ZeroSim(), 0.5, 0.8))
+
+    def test_galaxy_s27_ocean_mode_does_not_match_the_modem_post(self) -> None:
+        self.assertEqual(
+            poster.rare_stem_overlap(S27_OCEAN_MODE, EXYNOS_MODEM_POST), set())
+        self.assertEqual(
+            poster.rare_stem_overlap(EXYNOS_MODEM_POST, S27_OCEAN_MODE), set())
+        modem = self.record(EXYNOS_MODEM_POST, by="AndroidNews", post_id=50329097,
+                            url="https://lemdro.id/post/50329097")
+        incoming = poster.Cluster(items=[
+            self.item(S27_OCEAN_MODE, "androidheadlines",
+                      url="https://news.example/s27-ocean-mode"),
+        ])
+        self.assertIsNone(poster.community_hit(incoming, [modem], ZeroSim(), 0.5, 0.8))
+        self.assertIsNone(poster.dedupe_hit(incoming, [modem], ZeroSim(), 0.5, "we posted"))
+
