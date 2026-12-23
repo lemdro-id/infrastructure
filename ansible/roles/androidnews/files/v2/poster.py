@@ -22,16 +22,20 @@ What changed from v1:
     * 48h dedupe by normalized URL, by story cluster, and by rare headline
     stems (3+ shared, or 2+ with one distinctive stem of 5+ characters), against
     our own state and against recent !android posts (human and bot). Generic
-    leftovers (important, missing, part, support) are ignored, so 11+important
-    does not match. A match made only of news boilerplate (leak, reveal,
+    leftovers (important, missing, part, support) and weak action words
+    (upgrade, change, use) are ignored, so 11+important does not match and
+    S27+upgrade does not match. A match made only of news boilerplate (leak, reveal,
     rumor, spec, tip, price) and single digits is not a story, so leak+reveal
     does not match; those words still count when a real subject is shared.
     A model number plus a generic hardware word (18+camera) is not enough
     unless the titles share a brand family, and titles that name
-    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match. Two
-    launch/release headlines that share a distinctive rare stem (a product
-    name such as Antigravity) are the same story even when that is the only
-    rare stem they share. A BIG cluster, or one whose headline says rollout,
+    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match. A
+    component-qualified part (Exynos Modem 2700) is not the flagship SoC
+    of the same generation (Exynos 2700). Two titles that share a chip
+    generation number and a phone model code still match when that
+    qualifier agrees. Two launch/release headlines that share a distinctive
+    rare stem (a product name such as Antigravity) are the same story even
+    when that is the only rare stem they share. A BIG cluster, or one whose headline says rollout,
     launch, or official, is not a similarity-duplicate of an earlier preview,
     leak, teardown, first look, or rumor, nor of a post more than 24h older
     than the cluster's first item, unless the token cosine is at least 0.6.
@@ -246,6 +250,16 @@ _WEAK_HEADLINE_SURFACES = (
     # support") on groundwork+lay plus version noise.
     "lay", "lays", "laying", "groundwork", "pave", "paves", "paving",
     "long", "awaited",
+    # Action / noise verbs (2026-12-23). These describe any headline.
+    # 2026-12-22/23: "Exynos 2700 ... big upgrades for the Galaxy S27"
+    # matched the Exynos Modem 2700 post on 2700+s27+upgrad; "Galaxy S27
+    # Ocean Mode Could Be a Big Upgrade" matched the same post on
+    # s27+upgrad; "Google Home ... 20+ Changes" matched the Android 18
+    # DST post on chang+hom; "Moto AI Pin uses ... the camera" matched
+    # the GrapheneOS "use Motorola camera app" post on camera+use.
+    "upgrade", "upgrades", "upgraded", "upgrading",
+    "change", "changes", "changed", "changing",
+    "use", "uses", "using", "used",
 )
 WEAK_STEMS = frozenset(stem(w) for w in _WEAK_HEADLINE_SURFACES)
 
@@ -338,6 +352,57 @@ def title_brand_conflict(a: str, b: str) -> bool:
     """True when both titles name brands and those families do not overlap."""
     ba, bb = title_brand_families(a), title_brand_families(b)
     return bool(ba) and bool(bb) and ba.isdisjoint(bb)
+
+
+# Component qualifiers name a part, not the flagship SoC of the same
+# generation. "Exynos Modem 2700" is a modem; "Exynos 2700" is the SoC.
+# They share 2700 and often S27, and they are different products.
+_COMPONENT_QUALIFIER_SURFACES = (
+    "modem", "modems",
+)
+COMPONENT_QUALIFIER_STEMS = frozenset(stem(w) for w in _COMPONENT_QUALIFIER_SURFACES)
+
+
+def title_component_qualifiers(title: str) -> set[str]:
+    """Component-part words named in a headline (modem, ...)."""
+    return {t for t in tokens(title) if t in COMPONENT_QUALIFIER_STEMS}
+
+
+def _chip_generation_stems(title: str) -> set[str]:
+    """Four-digit chip generation numbers (2700, 2600, 5410), not years."""
+    return {
+        t for t in tokens(title)
+        if t.isdigit() and len(t) == 4 and not t.startswith(("19", "20"))
+    }
+
+
+def _model_code_stems(title: str) -> set[str]:
+    """Phone model codes such as s27, not bare numbers."""
+    return {t for t in tokens(title) if MODEL_CODE_RE.fullmatch(t)}
+
+
+def title_component_conflict(a: str, b: str) -> bool:
+    """True when one headline names a component-qualified part (modem)
+    and the other names the same chip generation without that qualifier."""
+    if title_component_qualifiers(a) == title_component_qualifiers(b):
+        return False
+    return bool(_chip_generation_stems(a) & _chip_generation_stems(b))
+
+
+def shared_chip_model_stems(a: str, b: str) -> set[str]:
+    """Shared chip generation + phone model, when the component qualifier agrees.
+
+    Two Exynos 2700 SoC headlines, or two Exynos Modem 2700 headlines, that
+    share 2700 and S27 are the same product story even when those are the
+    only rare stems they share. A modem headline and a SoC headline are not.
+    """
+    if title_component_conflict(a, b):
+        return set()
+    gens = _chip_generation_stems(a) & _chip_generation_stems(b)
+    models = _model_code_stems(a) & _model_code_stems(b)
+    if gens and models:
+        return gens | models
+    return set()
 
 
 def _number_stem(tok: str) -> bool:
@@ -2123,9 +2188,10 @@ def rare_stems(title: str) -> set[str]:
     """Stemmed headline words that can identify a story.
 
     Stopwords are already gone (tokens()). Generic Android-news words,
-    company / product-line words, and weak leftovers (important, missing,
-    part, support) are removed too, so two Galaxy Ultra headlines do not
-    match on galaxy+ultra alone, and two Pixel 11 headlines do not match
+    company / product-line words, weak leftovers (important, missing,
+    part, support), and weak action words (upgrade, change, use) are
+    removed too, so two Galaxy Ultra headlines do not match on
+    galaxy+ultra alone, and two Pixel 11 headlines do not match
     on 11+important or 11+support. Hardware nouns (camera, display, screen,
     price) stay in this set. News boilerplate (leak, reveal, rumor, spec,
     tip, price) stays too; rare_stem_overlap rejects a match made of only
@@ -2159,20 +2225,29 @@ def rare_stem_overlap(a: str, b: str) -> set[str]:
 
     Match on 3+ rare stems, or on 2+ when at least one distinctive
     (non-hardware, non-numeric) stem is 5+ characters (developer+address,
-    privat+cloud, trad+secret, 11+hilight). Weak leftovers have already
-    been stripped, so 11+important does not match. News boilerplate (leak,
+    privat+cloud, trad+secret, 11+hilight). Weak leftovers and weak action
+    words (upgrade, change, use) have already been stripped, so 11+important
+    and s27+upgrade do not match. News boilerplate (leak,
     reveal, rumor, spec, tip, price) plus single digits is not a match on
     its own; those words still count beside a real subject. A number plus a
     generic hardware word (18+camera) is not enough on its own, but is
     allowed when the titles share a brand family, so two Xiaomi 18 camera
     stories still match. Disjoint brand families (Xiaomi vs iPhone/Oppo)
-    never match.
+    never match. A modem-qualified chip and the flagship SoC of the same
+    generation never match. Two headlines that share a chip generation
+    number and a phone model code still match when that qualifier agrees.
     """
     if title_brand_conflict(a, b):
         return set()
+    # A component-qualified part is a different product from the flagship
+    # SoC of the same generation: Exynos Modem 2700 vs Exynos 2700.
+    if title_component_conflict(a, b):
+        return set()
     shared = rare_stems(a) & rare_stems(b)
     if not shared:
-        return set()
+        # 2700+s27 is still the same chip story when both headlines agree
+        # on the modem qualifier (both SoC, or both modem).
+        return shared_chip_model_stems(a, b)
     # News boilerplate (leak, reveal, rumor, spec, tip, price) and single
     # digits do not identify a story. 2026-12-18: nubia "leak reveals" matched
     # the Razr Flex human post on leak+reveal, and a Razr US price headline
@@ -2205,7 +2280,7 @@ def rare_stem_overlap(a: str, b: str) -> set[str]:
     # already need a 5+ character word) and 4+ stem matches are unchanged.
     if len(shared) == MIN_STEM_MATCH and not (
             shared & set(lead_stems(a)) and shared & set(lead_stems(b))):
-        return set()
+        return shared_chip_model_stems(a, b)
     distinctive = {s for s in shared if s not in HARDWARE_STEMS and not _number_stem(s)}
     if len(shared) >= 3 or (len(shared) >= 2 and any(len(s) >= 5 for s in distinctive)):
         return shared
@@ -2214,6 +2289,11 @@ def rare_stem_overlap(a: str, b: str) -> set[str]:
     if (len(shared) >= 2 and any(len(s) >= 5 for s in shared)
             and title_brand_families(a) & title_brand_families(b)):
         return shared
+    # Same generation + same phone model, qualifier agreeing: two Exynos
+    # 2700 SoC headlines that share only 2700 and S27 are still one story.
+    chip_model = shared_chip_model_stems(a, b)
+    if chip_model:
+        return shared | chip_model
     return set()
 
 
