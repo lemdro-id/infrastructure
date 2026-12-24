@@ -29,8 +29,10 @@ What changed from v1:
     does not match; those words still count when a real subject is shared.
     A model number plus a generic hardware word (18+camera) is not enough
     unless the titles share a brand family, and titles that name
-    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match. A
-    component-qualified part (Exynos Modem 2700) is not the flagship SoC
+    disjoint brands (Xiaomi vs iPhone/Oppo) never rare-stem match. An
+    exactly-2-stem match also cannot cross named products (YouTube vs
+    Motorola). A component-qualified part (Exynos Modem 2700) is not the
+    flagship SoC
     of the same generation (Exynos 2700). Two titles that share a chip
     generation number and a phone model code still match when that
     qualifier agrees. Two launch/release headlines that share a distinctive
@@ -520,6 +522,48 @@ def entities(title: str) -> tuple[set[str], set[str]]:
         if rx.search(text):
             weak.add(canon.strip())
     return strong, weak
+
+
+# Named apps/companies from NAMED identify a product family the same way
+# OEM brands do. Regulators and carriers recur across unrelated stories,
+# so a shared "EU" or "FCC" must not make YouTube and Motorola compatible.
+_NON_PRODUCT_NAMED = frozenset({
+    "fcc", "eu", "dma", "doj", "antitrust",
+    "verizon", "t-mobile", "at&t", "tsmc",
+})
+
+
+def title_product_families(title: str) -> set[str]:
+    """OEM brand families plus named apps, services, and companies."""
+    text = html.unescape(title or "").replace("\u2019", "'").replace("\u2018", "'")
+    named = {norm_entity(m.group(1)) for m in NAMED_RE.finditer(text)}
+    return title_brand_families(title) | (named - _NON_PRODUCT_NAMED)
+
+
+def _product_families_compatible(fa: set[str], fb: set[str]) -> bool:
+    """True when two family sets overlap, including YouTube / YouTube Music."""
+    if fa & fb:
+        return True
+    for a in fa:
+        for b in fb:
+            if a.startswith(b + " ") or b.startswith(a + " "):
+                return True
+    return False
+
+
+def title_product_conflict(a: str, b: str) -> bool:
+    """True when both titles name products and those families do not overlap.
+
+    OEM brands alone miss app stories: "YouTube Music ... cover art ...
+    pinning" is not a Motorola headline, but YouTube is not an OEM brand,
+    so cover+pin used to rare-stem match the Moto AI Pin post. Named
+    products close that gap for 2-stem and launch-stem matches. YouTube
+    and YouTube Music stay one family. A 3-stem rare-stem match is left
+    alone so Circle to Search and Gemini headlines about the same Android
+    18 assistant story can still re-find each other.
+    """
+    fa, fb = title_product_families(a), title_product_families(b)
+    return bool(fa) and bool(fb) and not _product_families_compatible(fa, fb)
 
 
 EVENT_CLASSES = {
@@ -2251,10 +2295,15 @@ def rare_stem_overlap(a: str, b: str) -> set[str]:
     its own; those words still count beside a real subject. A number plus a
     generic hardware word (18+camera) is not enough on its own, but is
     allowed when the titles share a brand family, so two Xiaomi 18 camera
-    stories still match. Disjoint brand families (Xiaomi vs iPhone/Oppo)
-    never match. A modem-qualified chip and the flagship SoC of the same
-    generation never match. Two headlines that share a chip generation
-    number and a phone model code still match when that qualifier agrees.
+    stories still match. Disjoint OEM brand families (Xiaomi vs
+    iPhone/Oppo) never match. An exactly-2-stem match also cannot cross
+    named-product families (YouTube vs Motorola): cover+pin is not a
+    story when one headline is YouTube Music cover art and the other is
+    a Moto AI Pin lens cover. A 3-stem match can still join headlines
+    that name different features of the same Android story. A
+    modem-qualified chip and the flagship SoC of the same generation
+    never match. Two headlines that share a chip generation number and a
+    phone model code still match when that qualifier agrees.
     """
     if title_brand_conflict(a, b):
         return set()
@@ -2301,12 +2350,20 @@ def rare_stem_overlap(a: str, b: str) -> set[str]:
             shared & set(lead_stems(a)) and shared & set(lead_stems(b))):
         return shared_chip_model_stems(a, b)
     distinctive = {s for s in shared if s not in HARDWARE_STEMS and not _number_stem(s)}
-    if len(shared) >= 3 or (len(shared) >= 2 and any(len(s) >= 5 for s in distinctive)):
+    # Two shared stems are weak evidence. If the headlines name disjoint
+    # products (YouTube Music vs Motorola), common words such as cover+pin
+    # are not a story. Three or more shared stems can still match: c168
+    # "Circle to Search ... Rival AI Assistants" and the AA "rival AI
+    # assistants ... Gemini-like" original share rival+assistant+18.
+    two_stem_product_conflict = len(shared) == 2 and title_product_conflict(a, b)
+    if (len(shared) >= 3 or (len(shared) >= 2 and any(len(s) >= 5 for s in distinctive))
+            ) and not two_stem_product_conflict:
         return shared
     # Number + hardware (or two hardware words) with a 5+ character stem
     # is only a match when both headlines name the same brand family.
     if (len(shared) >= 2 and any(len(s) >= 5 for s in shared)
-            and title_brand_families(a) & title_brand_families(b)):
+            and title_brand_families(a) & title_brand_families(b)
+            and not two_stem_product_conflict):
         return shared
     # Same generation + same phone model, qualifier agreeing: two Exynos
     # 2700 SoC headlines that share only 2700 and S27 are still one story.
@@ -2361,7 +2418,8 @@ def launch_stem_overlap(cluster_title: str, record_title: str) -> set[str]:
     not this case; is_rollout_followup still lets the actual ship post."""
     if not cluster_title or not record_title:
         return set()
-    if title_brand_conflict(cluster_title, record_title):
+    if title_brand_conflict(cluster_title, record_title) or title_product_conflict(
+            cluster_title, record_title):
         return set()
     if is_preview_framing(record_title):
         return set()

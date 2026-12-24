@@ -4356,3 +4356,132 @@ class ExynosComponentClusterSplitTests(PosterTestCase):
         self.assertIn(soc_cls[0], to_post, self.explain(clusters, to_post))
         self.assertNotIn(modem_cls[0], to_post)
 
+
+# Live titles from the 2026-12-23/24 false rare-stem dedupe. The YouTube
+# Music cover-art rollout (score 5) was skipped against post 50337732 on
+# cover+pin. The headlines share no brand or product: cover art + pinning
+# vs lens cover + AI Pin. YouTube is not an OEM brand, so the Xiaomi vs
+# iPhone guard did not fire, and cover is 5+ characters.
+YOUTUBE_MUSIC_COVER = (
+    "YouTube Music rolling out fullscreen cover art and Library pinning"
+)
+YOUTUBE_MUSIC_COVER_OTHER = (
+    "YouTube Music adds fullscreen cover art and Library pinning"
+)
+MOTO_AI_PIN_POST = (
+    "Motorola's Moto AI Pin surfaces in two colors with an automatic "
+    "lens cover for privacy"
+)  # 50337732
+MOTO_AI_PIN_OTHER = (
+    "Motorola Moto AI Pin leak shows two colors and an automatic camera lens cover"
+)
+MOTO_AI_PIN_LAUNCH = (
+    "Motorola launches Moto AI Pin with an automatic lens cover"
+)
+
+
+class YoutubeMusicMotoAiPinFalseDedupeTests(PosterTestCase):
+    """2026-12-23/24: cover+pin glued a YouTube Music rollout to the Moto
+    AI Pin post. Named-product families keep those stories apart."""
+
+    def test_youtube_music_cover_art_does_not_match_the_moto_ai_pin_post(self) -> None:
+        self.assertEqual(
+            poster.rare_stems(YOUTUBE_MUSIC_COVER) & poster.rare_stems(MOTO_AI_PIN_POST),
+            {"cover", "pin"},
+        )
+        self.assertEqual(
+            poster.title_product_families(YOUTUBE_MUSIC_COVER), {"youtube music"})
+        self.assertEqual(
+            poster.title_product_families(MOTO_AI_PIN_POST), {"motorola"})
+        self.assertTrue(poster.title_product_conflict(
+            YOUTUBE_MUSIC_COVER, MOTO_AI_PIN_POST))
+        # A 3-stem Android 18 assistant pair can still match across named
+        # features; the live miss was the weak two-stem cover+pin path.
+        self.assertEqual(
+            poster.rare_stem_overlap(
+                "Android 18 Could Open Circle to Search and App Control to Rival AI Assistants",
+                "Android 18 Beta 1 lays the groundwork for rival AI assistants to get Gemini-like privileges",
+            ),
+            {"18", "rival", "assistant"},
+        )
+        self.assertEqual(
+            poster.rare_stem_overlap(YOUTUBE_MUSIC_COVER, MOTO_AI_PIN_POST), set())
+        self.assertEqual(
+            poster.rare_stem_overlap(MOTO_AI_PIN_POST, YOUTUBE_MUSIC_COVER), set())
+        self.assertEqual(
+            poster.launch_stem_overlap(YOUTUBE_MUSIC_COVER, MOTO_AI_PIN_POST), set())
+        self.assertEqual(
+            poster.launch_stem_overlap(MOTO_AI_PIN_POST, YOUTUBE_MUSIC_COVER), set())
+        self.assertEqual(
+            poster.launch_stem_overlap(YOUTUBE_MUSIC_COVER, MOTO_AI_PIN_LAUNCH), set())
+        self.assertEqual(
+            poster.launch_stem_overlap(MOTO_AI_PIN_LAUNCH, YOUTUBE_MUSIC_COVER), set())
+
+        moto = self.record(MOTO_AI_PIN_POST, by="AndroidNews", post_id=50337732,
+                           url="https://lemdro.id/post/50337732")
+        yt_cluster = poster.Cluster(items=[
+            self.item(YOUTUBE_MUSIC_COVER, "9to5",
+                      url="https://9to5google.com/youtube-music-cover-art/"),
+            self.item(YOUTUBE_MUSIC_COVER_OTHER, "androidpolice",
+                      url="https://www.androidpolice.com/youtube-music-cover-art/"),
+        ])
+        self.assertIsNone(poster.community_hit(yt_cluster, [moto], ZeroSim(), 0.5, 0.8))
+        self.assertIsNone(poster.dedupe_hit(yt_cluster, [moto], ZeroSim(), 0.5, "we posted"))
+
+        yt = self.record(YOUTUBE_MUSIC_COVER, by="AndroidNews", post_id=50338001,
+                         url="https://lemdro.id/post/50338001")
+        moto_cluster = poster.Cluster(items=[
+            self.item(MOTO_AI_PIN_POST, "androidcentral",
+                      url="https://www.androidcentral.com/moto-ai-pin-colors/"),
+        ])
+        self.assertIsNone(poster.community_hit(moto_cluster, [yt], ZeroSim(), 0.5, 0.8))
+        self.assertIsNone(poster.dedupe_hit(moto_cluster, [yt], ZeroSim(), 0.5, "we posted"))
+
+    def test_two_youtube_music_cover_art_headlines_still_dedupe(self) -> None:
+        shared = poster.rare_stem_overlap(
+            YOUTUBE_MUSIC_COVER, YOUTUBE_MUSIC_COVER_OTHER)
+        self.assertIn("cover", shared)
+        self.assertIn("youtub", shared)
+        self.assertIn("music", shared)
+        posted = self.record(YOUTUBE_MUSIC_COVER, by="AndroidNews", post_id=50338001,
+                             url="https://9to5google.com/youtube-music-cover-art/")
+        incoming = poster.Cluster(items=[
+            self.item(YOUTUBE_MUSIC_COVER_OTHER, "androidpolice",
+                      url="https://www.androidpolice.com/youtube-music-cover-art/"),
+        ])
+        hit = poster.dedupe_hit(incoming, [posted], ZeroSim(), 0.5, "we posted")
+        self.assertIsNotNone(hit)
+        self.assertIn("rare stems", hit)
+        self.assertIn("cover", hit)
+        community = poster.community_hit(incoming, [posted], ZeroSim(), 0.5, 0.8)
+        self.assertIsNotNone(community)
+        self.assertIn("rare stems", community)
+
+    def test_two_moto_ai_pin_headlines_still_dedupe(self) -> None:
+        shared = poster.rare_stem_overlap(MOTO_AI_PIN_POST, MOTO_AI_PIN_OTHER)
+        self.assertIn("pin", shared)
+        self.assertIn("cover", shared)
+        posted = self.record(MOTO_AI_PIN_POST, by="AndroidNews", post_id=50337732,
+                             url="https://lemdro.id/post/50337732")
+        incoming = poster.Cluster(items=[
+            self.item(MOTO_AI_PIN_OTHER, "androidheadlines",
+                      url="https://www.androidheadlines.com/moto-ai-pin-colors/"),
+        ])
+        hit = poster.dedupe_hit(incoming, [posted], ZeroSim(), 0.5, "we posted")
+        self.assertIsNotNone(hit)
+        self.assertIn("rare stems", hit)
+        self.assertIn("pin", hit)
+        community = poster.community_hit(incoming, [posted], ZeroSim(), 0.5, 0.8)
+        self.assertIsNotNone(community)
+        self.assertIn("rare stems", community)
+
+    def test_youtube_and_youtube_music_stay_one_product_family(self) -> None:
+        self.assertFalse(poster.title_product_conflict(
+            "YouTube rolling out fullscreen cover art and Library pinning",
+            YOUTUBE_MUSIC_COVER_OTHER,
+        ))
+        self.assertTrue(poster.rare_stem_overlap(
+            "YouTube rolling out fullscreen cover art and Library pinning",
+            YOUTUBE_MUSIC_COVER_OTHER,
+        ))
+
