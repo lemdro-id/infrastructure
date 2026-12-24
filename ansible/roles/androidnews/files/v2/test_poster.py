@@ -4485,3 +4485,225 @@ class YoutubeMusicMotoAiPinFalseDedupeTests(PosterTestCase):
             YOUTUBE_MUSIC_COVER_OTHER,
         ))
 
+
+def _rss_item(inner: str) -> str:
+    return (
+        '<?xml version="1.0"?><rss version="2.0" '
+        'xmlns:content="http://purl.org/rss/1.0/modules/content/" '
+        'xmlns:media="http://search.yahoo.com/mrss/">'
+        "<channel><item>"
+        "<title>Pixel 11 launched</title>"
+        "<link>https://example.com/pixel-11</link>"
+        f"{inner}"
+        "</item></channel></rss>"
+    )
+
+
+class FeedImageExtractionTests(PosterTestCase):
+    """RSS/Atom article images used as Lemmy custom_thumbnail."""
+
+    def image(self, xml: str) -> str:
+        items = poster.parse_feed(xml)
+        self.assertEqual(len(items), 1)
+        return items[0].get("image") or ""
+
+    def test_media_content_prefers_largest_width(self) -> None:
+        xml = _rss_item(
+            '<media:content url="https://cdn.example.com/small.jpg" '
+            'medium="image" width="320"/>'
+            '<media:content url="https://cdn.example.com/large.jpg" '
+            'type="image/jpeg" width="1280"/>'
+            '<media:thumbnail url="https://cdn.example.com/thumb.jpg"/>'
+        )
+        self.assertEqual(self.image(xml), "https://cdn.example.com/large.jpg")
+
+    def test_aa_shaped_media_content_medium_image(self) -> None:
+        xml = (
+            '<?xml version="1.0"?><rss version="2.0" '
+            'xmlns:media="https://search.yahoo.com/mrss/" '
+            'xmlns:content="http://purl.org/rss/1.0/modules/content/">'
+            "<channel><item>"
+            "<title>Survey says Google Messages needs more inbox categories</title>"
+            "<link>https://www.androidauthority.com/google-messages-inbox-categories-poll-results-3749108/</link>"
+            "<description><![CDATA[Readers want more order and more options.]]></description>"
+            '<media:content name="AndroidAuthority" '
+            'url="https://www.androidauthority.com/wp-content/uploads/2026/11/google-messages-2026-redesign-hero-2-scaled.jpg" '
+            'medium="image"/>'
+            "<content:encoded><![CDATA[<p>Body without a hero img.</p>]]></content:encoded>"
+            "</item></channel></rss>"
+        )
+        self.assertEqual(
+            self.image(xml),
+            "https://www.androidauthority.com/wp-content/uploads/2026/11/google-messages-2026-redesign-hero-2-scaled.jpg",
+        )
+
+    def test_media_thumbnail(self) -> None:
+        xml = _rss_item(
+            '<media:thumbnail url="https://cdn.example.com/thumb.jpg" width="640"/>'
+            '<enclosure url="https://cdn.example.com/encl.jpg" type="image/jpeg"/>'
+        )
+        self.assertEqual(self.image(xml), "https://cdn.example.com/thumb.jpg")
+
+    def test_enclosure_image_mime(self) -> None:
+        xml = _rss_item(
+            '<enclosure url="https://cdn.example.com/hero.webp" type="image/webp" length="12"/>'
+            "<description><![CDATA[<img src=\"https://cdn.example.com/from-body.jpg\"/>]]></description>"
+        )
+        self.assertEqual(self.image(xml), "https://cdn.example.com/hero.webp")
+
+    def test_img_in_content_encoded(self) -> None:
+        xml = _rss_item(
+            "<description><![CDATA[Short blurb with no image.]]></description>"
+            "<content:encoded><![CDATA["
+            '<p><img src="https://cdn.example.com/from-encoded.jpg?w=1600&amp;strip=all"/></p>'
+            "]]></content:encoded>"
+        )
+        self.assertEqual(
+            self.image(xml),
+            "https://cdn.example.com/from-encoded.jpg?w=1600&strip=all",
+        )
+
+    def test_img_in_description_when_no_encoded(self) -> None:
+        xml = _rss_item(
+            '<description><![CDATA[<div class="feat-image">'
+            '<img src="https://9to5google.com/wp-content/uploads/hero.jpg"/>'
+            "</div>]]></description>"
+        )
+        self.assertEqual(self.image(xml), "https://9to5google.com/wp-content/uploads/hero.jpg")
+
+    def test_atom_content_img(self) -> None:
+        xml = """<?xml version="1.0"?>
+        <feed xmlns="http://www.w3.org/2005/Atom">
+          <entry>
+            <title>Android Auto redesign starts rolling out</title>
+            <link rel="alternate" href="https://www.theverge.com/tech/android-auto"/>
+            <content type="html">&lt;figure&gt;&lt;img src="https://cdn.example.com/verge.jpg"/&gt;&lt;/figure&gt;</content>
+          </entry>
+        </feed>"""
+        self.assertEqual(self.image(xml), "https://cdn.example.com/verge.jpg")
+
+    def test_no_image(self) -> None:
+        xml = _rss_item("<description><![CDATA[Just text, no picture.]]></description>")
+        self.assertEqual(self.image(xml), "")
+
+    def test_relative_and_non_http_urls_are_ignored(self) -> None:
+        xml = _rss_item(
+            '<media:content url="/relative.jpg" medium="image"/>'
+            '<media:thumbnail url="ftp://cdn.example.com/thumb.jpg"/>'
+            '<enclosure url="images/hero.jpg" type="image/jpeg"/>'
+            '<description><![CDATA[<img src="/also-relative.jpg"/>'
+            '<img src="https://cdn.example.com/ok.jpg"/>]]></description>'
+        )
+        self.assertEqual(self.image(xml), "https://cdn.example.com/ok.jpg")
+
+    def test_non_image_media_content_is_skipped(self) -> None:
+        xml = _rss_item(
+            '<media:content url="https://cdn.example.com/clip.mp4" medium="video" type="video/mp4"/>'
+            '<media:thumbnail url="https://cdn.example.com/thumb.jpg"/>'
+        )
+        self.assertEqual(self.image(xml), "https://cdn.example.com/thumb.jpg")
+
+
+class ClusterThumbnailAndPostPayloadTests(PosterTestCase):
+    def test_thumbnail_comes_from_the_chosen_link_article(self) -> None:
+        aa = self.item(
+            "Google Messages inbox categories poll results",
+            "authority-media",
+            url="https://www.androidauthority.com/google-messages-inbox-categories-poll-results-3749108/",
+        )
+        nine = self.item(
+            "Google Messages inbox categories poll results",
+            "9to5",
+            url="https://9to5google.com/google-messages-inbox-categories/",
+        )
+        aa.image = "https://www.androidauthority.com/wp-content/uploads/aa-hero.jpg"
+        nine.image = "https://9to5google.com/wp-content/uploads/9to5-hero.jpg"
+        cl = self.cluster([aa, nine])
+        cl.rep = aa
+        cl.post_url, cl.post_title = aa.url, aa.title
+        self.assertEqual(poster.cluster_thumbnail(cl), aa.image)
+        cl.rep = nine
+        cl.post_url, cl.post_title = nine.url, nine.title
+        self.assertEqual(poster.cluster_thumbnail(cl), nine.image)
+
+    def test_thumbnail_follows_post_url_when_rep_is_a_different_outlet(self) -> None:
+        aa = self.item(
+            "Google Messages inbox categories poll results",
+            "authority-media",
+            url="https://www.androidauthority.com/google-messages-inbox-categories-poll-results-3749108/",
+        )
+        nine = self.item(
+            "Google Messages inbox categories poll results",
+            "9to5",
+            url="https://9to5google.com/google-messages-inbox-categories/",
+        )
+        aa.image = "https://www.androidauthority.com/wp-content/uploads/aa-hero.jpg"
+        nine.image = "https://9to5google.com/wp-content/uploads/9to5-hero.jpg"
+        cl = self.cluster([aa, nine])
+        cl.rep = aa
+        cl.post_url, cl.post_title = nine.url, nine.title
+        self.assertEqual(poster.cluster_thumbnail(cl), nine.image)
+        self.assertNotEqual(poster.cluster_thumbnail(cl), aa.image)
+
+    def test_missing_image_on_chosen_article_does_not_borrow_another_outlet(self) -> None:
+        aa = self.item(
+            "Google Messages inbox categories poll results",
+            "authority-media",
+            url="https://www.androidauthority.com/google-messages-inbox-categories-poll-results-3749108/",
+        )
+        nine = self.item(
+            "Google Messages inbox categories poll results",
+            "9to5",
+            url="https://9to5google.com/google-messages-inbox-categories/",
+        )
+        nine.image = "https://9to5google.com/wp-content/uploads/9to5-hero.jpg"
+        cl = self.cluster([aa, nine])
+        cl.rep = aa
+        cl.post_url, cl.post_title = aa.url, aa.title
+        self.assertEqual(poster.cluster_thumbnail(cl), "")
+
+    def test_cited_primary_page_without_an_item_has_no_thumbnail(self) -> None:
+        nine = self.item(
+            "Android 18 beta is rolling out",
+            "9to5",
+            url="https://9to5google.com/android-18-beta/",
+        )
+        nine.image = "https://9to5google.com/wp-content/uploads/9to5-hero.jpg"
+        cl = self.cluster([nine])
+        cl.rep = None
+        cl.post_url = "https://developer.android.com/about/versions/18"
+        cl.post_title = "Android 18"
+        self.assertEqual(poster.cluster_thumbnail(cl), "")
+
+    def test_create_post_includes_custom_thumbnail_only_when_image_exists(self) -> None:
+        lemmy = poster.Lemmy("https://lemdro.id/api/v3", "AndroidNewsBot/2.0")
+        captured: dict = {}
+
+        def fake_request(method, path, params=None, body=None):
+            captured["method"] = method
+            captured["path"] = path
+            captured["body"] = dict(body or {})
+            return {"post_view": {"post": {"id": 1}}}
+
+        lemmy._request = fake_request  # type: ignore[method-assign]
+        lemmy.create_post(7, "Pixel 11 launched", "https://example.com/pixel-11")
+        self.assertEqual(captured["method"], "POST")
+        self.assertEqual(captured["path"], "/post")
+        self.assertNotIn("custom_thumbnail", captured["body"])
+        self.assertEqual(captured["body"]["url"], "https://example.com/pixel-11")
+
+        lemmy.create_post(
+            7, "Pixel 11 launched", "https://example.com/pixel-11",
+            custom_thumbnail="https://cdn.example.com/pixel-11.jpg",
+        )
+        self.assertEqual(
+            captured["body"]["custom_thumbnail"],
+            "https://cdn.example.com/pixel-11.jpg",
+        )
+
+        lemmy.create_post(
+            7, "Pixel 11 launched", "https://example.com/pixel-11",
+            custom_thumbnail="/relative.jpg",
+        )
+        self.assertNotIn("custom_thumbnail", captured["body"])
+

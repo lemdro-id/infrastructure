@@ -584,6 +584,126 @@ def events(title: str) -> set[str]:
 
 
 HREF_RE = re.compile(r"""href\s*=\s*["']([^"']+)["']""", re.I)
+IMG_SRC_RE = re.compile(
+    r"""<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""",
+    re.I | re.S,
+)
+MRSS_NS = (
+    "{http://search.yahoo.com/mrss/}",
+    "{https://search.yahoo.com/mrss/}",
+)
+
+
+def absolute_http_url(url: str) -> str:
+    """Return url if it is an absolute http(s) URL, else ''."""
+    url = html.unescape((url or "").strip())
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return url
+    return ""
+
+
+def _is_mrss(tag: str) -> bool:
+    return bool(tag) and tag.startswith(MRSS_NS)
+
+
+def _media_width(el: ET.Element) -> int:
+    try:
+        return int(el.get("width") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _element_markup(el: ET.Element) -> str:
+    if list(el):
+        parts = [el.text or ""]
+        for child in el:
+            parts.append(ET.tostring(child, encoding="unicode"))
+            if child.tail:
+                parts.append(child.tail)
+        return "".join(parts)
+    return el.text or ""
+
+
+def _first_img_src(blob: str) -> str:
+    for text in (blob or "", html.unescape(blob or "")):
+        for m in IMG_SRC_RE.finditer(text):
+            src = m.group(1) or m.group(2) or m.group(3) or ""
+            url = absolute_http_url(src)
+            if url:
+                return url
+    return ""
+
+
+def _best_media_url(candidates: list[tuple[int, int, str]]) -> str:
+    """Largest width wins; ties keep the first candidate."""
+    if not candidates:
+        return ""
+    return max(candidates)[2]
+
+
+def extract_feed_image(node: ET.Element) -> str:
+    """Article image from a feed item/entry, if the feed provides one.
+
+    Order: media:content (image type or medium=image, largest width),
+    media:thumbnail, an enclosure with an image MIME type, then the first
+    absolute <img src> in content:encoded / Atom content / description.
+    Relative and non-http(s) URLs are ignored.
+    """
+    media_contents: list[tuple[int, int, str]] = []
+    thumbnails: list[tuple[int, int, str]] = []
+    enclosures: list[str] = []
+    encoded_html: list[str] = []
+    content_html: list[str] = []
+    description_html: list[str] = []
+    idx = 0
+    for el in node.iter():
+        if el is node:
+            continue
+        name = local_name(el.tag)
+        if name == "content" and _is_mrss(el.tag):
+            medium = (el.get("medium") or "").lower()
+            typ = (el.get("type") or "").lower()
+            if medium == "image" or typ.startswith("image/"):
+                url = absolute_http_url(el.get("url") or (el.text or "").strip())
+                if url:
+                    media_contents.append((_media_width(el), -idx, url))
+                    idx += 1
+        elif name == "thumbnail" and _is_mrss(el.tag):
+            url = absolute_http_url(el.get("url") or (el.text or "").strip())
+            if url:
+                thumbnails.append((_media_width(el), -idx, url))
+                idx += 1
+        elif name == "enclosure":
+            typ = (el.get("type") or "").lower()
+            if typ.startswith("image/"):
+                url = absolute_http_url(el.get("url") or "")
+                if url:
+                    enclosures.append(url)
+        elif name == "link" and (el.get("rel") or "") == "enclosure":
+            typ = (el.get("type") or "").lower()
+            if typ.startswith("image/"):
+                url = absolute_http_url(el.get("href") or "")
+                if url:
+                    enclosures.append(url)
+        elif name == "encoded":
+            encoded_html.append(_element_markup(el))
+        elif name == "description":
+            description_html.append(_element_markup(el))
+        elif name in {"content", "summary"} and not _is_mrss(el.tag):
+            content_html.append(_element_markup(el))
+    picked = _best_media_url(media_contents) or _best_media_url(thumbnails)
+    if picked:
+        return picked
+    if enclosures:
+        return enclosures[0]
+    for blob in encoded_html + content_html + description_html:
+        url = _first_img_src(blob)
+        if url:
+            return url
+    return ""
 
 
 # --------------------------------------------------------------------------
@@ -612,6 +732,7 @@ class Item:
     bonus: dict[str, str] = field(default_factory=dict)
     relevant: bool = True
     primary_links: set[str] = field(default_factory=set)
+    image: str = ""  # article image URL from the feed, if any
 
     def __post_init__(self) -> None:
         self.norm_url = normalize_url(self.url)
@@ -705,6 +826,7 @@ def parse_feed(raw: str) -> list[dict]:
                 elif name in {"description", "encoded", "content", "summary"}:
                     d["body"] += " " + text
             d["link"] = d["link"] or guid
+            d["image"] = extract_feed_image(node)
             items.append(d)
     elif tag == "feed":
         for node in root:
@@ -730,13 +852,15 @@ def parse_feed(raw: str) -> list[dict]:
                 elif name in {"content", "summary"}:
                     d["body"] += " " + ("".join(child.itertext()) or "")
             d["link"] = alt or d["link"]
+            d["image"] = extract_feed_image(node)
             items.append(d)
     else:
         raise ValueError(f"Unrecognized feed root: {tag}")
     return items
 
 
-def make_item(source: dict, title: str, url: str, published: datetime | None, body: str = "") -> Item:
+def make_item(source: dict, title: str, url: str, published: datetime | None, body: str = "",
+              image: str = "") -> Item:
     links = []
     for href in HREF_RE.findall(html.unescape(body or "")):
         if href.startswith("http"):
@@ -752,6 +876,7 @@ def make_item(source: dict, title: str, url: str, published: datetime | None, bo
         role=source.get("role") or "post",
         priority=int(source.get("priority") or 1),
         links=links,
+        image=absolute_http_url(image),
     )
 
 
@@ -771,7 +896,8 @@ def fetch_rss(source: dict, user_agent: str, cache_dir: Path | None, offline: bo
         link = d.get("link") or ""
         if link.startswith("/"):
             link = urllib.parse.urljoin(source["url"], link)
-        out.append(make_item(source, d.get("title") or "", link, parse_dt(d.get("date")), d.get("body") or ""))
+        out.append(make_item(source, d.get("title") or "", link, parse_dt(d.get("date")),
+                             d.get("body") or "", d.get("image") or ""))
     return out
 
 
@@ -1823,6 +1949,27 @@ def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
     cl.post_url, cl.post_title = cl.rep.url, cl.rep.title
 
 
+def cluster_thumbnail(cl: Cluster) -> str:
+    """Image belonging to the chosen link's article, never another outlet's.
+
+    The posted URL is cl.post_url, which can differ from cl.rep (major-outlet
+    preference, official links). Match that URL first; use cl.rep.image only
+    when rep is the same article.
+    """
+    key = normalize_url(cl.post_url)
+    if not key:
+        return ""
+    for item in cl.items:
+        if item.norm_url == key:
+            return item.image or ""
+    official = OFFICIAL_INDEX.get(key)
+    if official is not None:
+        return official.image or ""
+    if cl.rep is not None and cl.rep.norm_url == key:
+        return cl.rep.image or ""
+    return ""
+
+
 _TITLE_CACHE: dict[str, str | None] = {}
 OFFICIAL_INDEX: dict[str, Item] = {}  # norm_url -> item from an official feed (any age)
 SIM_REF: list = []  # the current Similarity, for representative choice
@@ -1948,9 +2095,13 @@ class Lemmy:
                 break
         return out
 
-    def create_post(self, community_id: int, title: str, url: str) -> dict:
-        return self._request("POST", "/post", body={"name": title[:200], "url": url,
-                                                    "community_id": community_id, "nsfw": False})
+    def create_post(self, community_id: int, title: str, url: str,
+                    custom_thumbnail: str | None = None) -> dict:
+        body = {"name": title[:200], "url": url, "community_id": community_id, "nsfw": False}
+        thumb = absolute_http_url(custom_thumbnail or "")
+        if thumb:
+            body["custom_thumbnail"] = thumb
+        return self._request("POST", "/post", body=body)
 
 
 def lemmy_post_records(posts: list[dict]) -> list[dict]:
@@ -3103,7 +3254,8 @@ def main(argv: list[str] | None = None) -> int:
     errors = 0
     for cl in to_post:
         try:
-            lemmy.create_post(cid, cl.post_title, cl.post_url)
+            lemmy.create_post(cid, cl.post_title, cl.post_url,
+                              custom_thumbnail=cluster_thumbnail(cl) or None)
         except Exception as exc:  # noqa: BLE001
             print(f"Failed to post {cl.post_url}: {exc}", file=sys.stderr)
             errors += 1
