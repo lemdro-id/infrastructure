@@ -1950,9 +1950,12 @@ def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
 
 
 def cluster_thumbnail(cl: Cluster) -> str:
-    """Image belonging to the chosen link's article, never another outlet's."""
-    if cl.rep is not None:
-        return cl.rep.image or ""
+    """Image belonging to the chosen link's article, never another outlet's.
+
+    The posted URL is cl.post_url, which can differ from cl.rep (major-outlet
+    preference, official links). Match that URL first; use cl.rep.image only
+    when rep is the same article.
+    """
     key = normalize_url(cl.post_url)
     if not key:
         return ""
@@ -1962,6 +1965,8 @@ def cluster_thumbnail(cl: Cluster) -> str:
     official = OFFICIAL_INDEX.get(key)
     if official is not None:
         return official.image or ""
+    if cl.rep is not None and cl.rep.norm_url == key:
+        return cl.rep.image or ""
     return ""
 
 

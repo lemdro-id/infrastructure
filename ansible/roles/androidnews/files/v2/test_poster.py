@@ -4626,6 +4626,25 @@ class ClusterThumbnailAndPostPayloadTests(PosterTestCase):
         cl.post_url, cl.post_title = nine.url, nine.title
         self.assertEqual(poster.cluster_thumbnail(cl), nine.image)
 
+    def test_thumbnail_follows_post_url_when_rep_is_a_different_outlet(self) -> None:
+        aa = self.item(
+            "Google Messages inbox categories poll results",
+            "authority-media",
+            url="https://www.androidauthority.com/google-messages-inbox-categories-poll-results-3749108/",
+        )
+        nine = self.item(
+            "Google Messages inbox categories poll results",
+            "9to5",
+            url="https://9to5google.com/google-messages-inbox-categories/",
+        )
+        aa.image = "https://www.androidauthority.com/wp-content/uploads/aa-hero.jpg"
+        nine.image = "https://9to5google.com/wp-content/uploads/9to5-hero.jpg"
+        cl = self.cluster([aa, nine])
+        cl.rep = aa
+        cl.post_url, cl.post_title = nine.url, nine.title
+        self.assertEqual(poster.cluster_thumbnail(cl), nine.image)
+        self.assertNotEqual(poster.cluster_thumbnail(cl), aa.image)
+
     def test_missing_image_on_chosen_article_does_not_borrow_another_outlet(self) -> None:
         aa = self.item(
             "Google Messages inbox categories poll results",
