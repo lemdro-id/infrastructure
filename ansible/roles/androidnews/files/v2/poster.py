@@ -605,6 +605,37 @@ def absolute_http_url(url: str) -> str:
     return ""
 
 
+# Android Authority image host challenges the OVH server IP, so pict-rs cannot
+# fetch AA images directly. Route them through the feed-proxy Worker instead.
+AA_IMAGE_HOSTS = frozenset({"www.androidauthority.com", "androidauthority.com"})
+AA_IMAGE_PREFIX = "/wp-content/uploads/"
+AA_IMAGE_PATH_RE = re.compile(
+    r"^\d{4}/\d{2}/[A-Za-z0-9._-]+\.(jpe?g|png|webp|gif|avif)$"
+)
+AA_IMAGE_WORKER = "https://androidnews-feed-proxy.corvettecole.workers.dev/aa-img/"
+
+
+def thumbnail_fetch_url(url: str) -> str:
+    """URL Lemmy/pict-rs should fetch for a thumbnail.
+
+    Non-AA URLs are returned unchanged. AA upload URLs whose path matches the
+    Worker's image route become the Worker URL (query string dropped). Other
+    AA URLs return '' so no custom_thumbnail is sent and Lemmy falls back to
+    its own handling, instead of a URL pict-rs cannot fetch.
+    """
+    if not url:
+        return ""
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.hostname or "").lower() not in AA_IMAGE_HOSTS:
+        return url
+    if not parsed.path.startswith(AA_IMAGE_PREFIX):
+        return ""
+    rel = parsed.path[len(AA_IMAGE_PREFIX):]
+    if not AA_IMAGE_PATH_RE.match(rel):
+        return ""
+    return AA_IMAGE_WORKER + rel
+
+
 def _is_mrss(tag: str) -> bool:
     return bool(tag) and tag.startswith(MRSS_NS)
 
@@ -2098,7 +2129,7 @@ class Lemmy:
     def create_post(self, community_id: int, title: str, url: str,
                     custom_thumbnail: str | None = None) -> dict:
         body = {"name": title[:200], "url": url, "community_id": community_id, "nsfw": False}
-        thumb = absolute_http_url(custom_thumbnail or "")
+        thumb = thumbnail_fetch_url(absolute_http_url(custom_thumbnail or ""))
         if thumb:
             body["custom_thumbnail"] = thumb
         return self._request("POST", "/post", body=body)

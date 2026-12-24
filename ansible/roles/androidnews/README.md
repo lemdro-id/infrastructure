@@ -88,9 +88,11 @@ v2 starts with an empty `state-v2.json` (mode 600). That is safe: it reads Andro
 
 Watch `v2/poster.log`. A poll takes about 7–10 s; most of that is fetching feeds.
 
-## Valnet feeds (Android Police and XDA)
+## Valnet feeds (Android Police and XDA) and Android Authority images
 
 Android Police and XDA (Valnet) block the OVH server IP `51.81.109.184`, so those two feeds are fetched via the allowlisted Worker `androidnews-feed-proxy` on workers.dev (`worker/feed-proxy.js`). Ansible does not deploy the Worker. It allows two paths (`/androidpolice` and `/xda`), caches for 10 minutes, and returns 404 for everything else. To undo, point the two `url` fields in `files/v2/config.yaml` back at the sites (`https://www.androidpolice.com/feed/news/` and `https://www.xda-developers.com/feed/news/`) and delete the Worker.
+
+The same Worker also serves Android Authority article images, because `www.androidauthority.com` challenges the OVH server IP and pict-rs could not fetch AA thumbnails. `GET /aa-img/<YYYY>/<MM>/<file>` returns `https://www.androidauthority.com/wp-content/uploads/<YYYY>/<MM>/<file>`. The path must match `^\d{4}/\d{2}/[A-Za-z0-9._-]+\.(jpe?g|png|webp|gif|avif)$`, only GET is accepted, and query strings are ignored. The Worker passes through only an upstream 200 with an `image/*` content type (404 if AA says 404 or 410, otherwise 502) and caches images for one day. Before sending `custom_thumbnail`, `poster.py` rewrites AA upload URLs (hosts `www.androidauthority.com` and `androidauthority.com`) to this route. An AA image URL that does not match the pattern is not sent, so Lemmy falls back to its own thumbnail handling. Other hosts' image URLs are unchanged. To undo only the image route, redeploy the previous Worker version and revert the `thumbnail_fetch_url` change in `poster.py`.
 
 ## Roll back to v1
 

@@ -4707,3 +4707,86 @@ class ClusterThumbnailAndPostPayloadTests(PosterTestCase):
         )
         self.assertNotIn("custom_thumbnail", captured["body"])
 
+
+    def test_create_post_routes_android_authority_thumbnail_via_worker(self) -> None:
+        lemmy = poster.Lemmy("https://lemdro.id/api/v3", "AndroidNewsBot/2.0")
+        captured: dict = {}
+
+        def fake_request(method, path, params=None, body=None):
+            captured["body"] = dict(body or {})
+            return {"post_view": {"post": {"id": 1}}}
+
+        lemmy._request = fake_request  # type: ignore[method-assign]
+        lemmy.create_post(
+            7, "AA story", "https://www.androidauthority.com/story-1/",
+            custom_thumbnail=(
+                "https://www.androidauthority.com/wp-content/uploads/2026/11/"
+                "google-messages-2026-redesign-hero-2-scaled.jpg"
+            ),
+        )
+        self.assertEqual(
+            captured["body"]["custom_thumbnail"],
+            "https://androidnews-feed-proxy.corvettecole.workers.dev/aa-img/"
+            "2026/11/google-messages-2026-redesign-hero-2-scaled.jpg",
+        )
+
+        # AA image the Worker route cannot serve: no custom_thumbnail.
+        lemmy.create_post(
+            7, "AA story", "https://www.androidauthority.com/story-1/",
+            custom_thumbnail="https://www.androidauthority.com/wp-content/uploads/hero.svg",
+        )
+        self.assertNotIn("custom_thumbnail", captured["body"])
+
+
+class AndroidAuthorityThumbnailProxyTests(PosterTestCase):
+    """AA thumbnails are rewritten to the feed-proxy Worker image route."""
+
+    WORKER = "https://androidnews-feed-proxy.corvettecole.workers.dev/aa-img/"
+
+    def test_rewrites_www_and_bare_hosts(self) -> None:
+        for host in ("www.androidauthority.com", "androidauthority.com"):
+            self.assertEqual(
+                poster.thumbnail_fetch_url(
+                    f"https://{host}/wp-content/uploads/2025/09/E-Ink-Devices-Reading-scaled.jpg"
+                ),
+                self.WORKER + "2025/09/E-Ink-Devices-Reading-scaled.jpg",
+            )
+
+    def test_drops_query_string_and_keeps_allowed_extensions(self) -> None:
+        self.assertEqual(
+            poster.thumbnail_fetch_url(
+                "https://www.androidauthority.com/wp-content/uploads/2026/11/a.jpg?resize=300"
+            ),
+            self.WORKER + "2026/11/a.jpg",
+        )
+        for ext in ("jpeg", "png", "webp", "gif", "avif"):
+            self.assertEqual(
+                poster.thumbnail_fetch_url(
+                    f"https://www.androidauthority.com/wp-content/uploads/2026/01/a.{ext}"
+                ),
+                self.WORKER + f"2026/01/a.{ext}",
+            )
+
+    def test_unroutable_aa_urls_are_omitted(self) -> None:
+        for url in (
+            "https://www.androidauthority.com/wp-content/uploads/hero.jpg",
+            "https://www.androidauthority.com/wp-content/uploads/2026/11/a.svg",
+            "https://www.androidauthority.com/wp-content/uploads/2026/11/sub/a.jpg",
+            "https://www.androidauthority.com/wp-content/uploads/2026/11/a%20b.jpg",
+            "https://www.androidauthority.com/images/a.jpg",
+            "https://cdn.androidauthority.com/wp-content/uploads/2026/11/a.jpg",
+        ):
+            if "cdn." in url:
+                # Not an AA host we rewrite; left unchanged.
+                self.assertEqual(poster.thumbnail_fetch_url(url), url)
+            else:
+                self.assertEqual(poster.thumbnail_fetch_url(url), "", url)
+
+    def test_non_aa_urls_unchanged(self) -> None:
+        for url in (
+            "https://cdn.example.com/pixel-11.jpg",
+            "https://www.androidpolice.com/wp-content/uploads/2026/11/a.jpg",
+            "https://notandroidauthority.com/wp-content/uploads/2026/11/a.jpg",
+        ):
+            self.assertEqual(poster.thumbnail_fetch_url(url), url)
+        self.assertEqual(poster.thumbnail_fetch_url(""), "")
