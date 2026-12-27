@@ -6,7 +6,7 @@ x-logging: &default-logging
 
 services:
   lemmy:
-    image: dessalines/lemmy:0.19.22
+    image: ghcr.io/lemdro-id/lemmy:0.19.22-lemdroid-42f4491
     hostname: lemmy
     restart: always
     logging: *default-logging

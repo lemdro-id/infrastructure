@@ -1,16 +1,28 @@
 # lemdro.id local patches
 
-Deviations from stock Lemmy 0.19.22, Photon v2.4.3, and the roles in this repository, as they run on the backend server (lemdroid-ovh).
+Deviations from stock Lemmy 0.19.22, Photon v2.4.3, and the roles in this repository, as they run on the backend server (lemdroid-ovh). The Lemmy container is the fork image in section 0 (`ghcr.io/lemdro-id/lemmy:0.19.22-lemdroid-42f4491`).
 
-Last updated 20 November 2026, 16:00 CET (Europe/Berlin). The server clock is UTC.
+Last updated 27 December 2026. The server clock is UTC.
 
 Check everything that lives on the server with `sudo lemdroid-patch-check` (read-only; exits non-zero if anything has drifted). Cloudflare-only items are documented here and are **not** installed, updated, or checked by Ansible or by that script. Change them in the Cloudflare dashboard or API.
 
-The `lemdroid_patches` role installs sections 1 and 2: the SQL and scripts, logrotate, the checker, and — only when `lemdroid_start_services` is true — the cron jobs, plus a one-shot apply of the now() fix. The Photon Explore patch (section 3) is recorded under `ansible/roles/lemdroid_patches/photon/` but is not deployed by the playbook. AndroidNews v2 and the Valnet feed-proxy Worker source (sections 4 and 5) are managed by the `androidnews` role.
+The `lemmy` role pins the fork image in section 0. The `lemdroid_patches` role installs sections 1 and 2: the SQL and scripts, logrotate, the checker, and — only when `lemdroid_start_services` is true — the cron jobs, plus a one-shot apply of the now() fix. The Photon Explore patch (section 3) is recorded under `ansible/roles/lemdroid_patches/photon/` but is not deployed by the playbook. AndroidNews v2 and the Valnet feed-proxy Worker source (sections 4 and 5) are managed by the `androidnews` role.
 
-Before any Lemmy upgrade, read sections 1 and 2 and remove or refresh those hooks so they do not run against a new schema.
+Before any Lemmy upgrade, read sections 0, 1 and 2 and remove or refresh those hooks so they do not run against a new schema.
 
 ---
+
+## 0. Lemmy 0.19.22 fork image (container, managed by the lemmy role)
+
+- **What:** `/root/lemmy/docker-compose.yml` runs `ghcr.io/lemdro-id/lemmy:0.19.22-lemdroid-42f4491` (`linux/amd64`) instead of stock `dessalines/lemmy:0.19.22`. The image is built from [lemdro-id/lemmy](https://github.com/lemdro-id/lemmy) at `42f44914f9eb6df60d612ddfcc07a5a53e5d3ace` on top of upstream `0.19.22` (`12c347a8a1d9b18918d2fd960fdcfb94b0853e1b`). Source: [lemdro-id/lemmy PR #2](https://github.com/lemdro-id/lemmy/pull/2). The package is public on GHCR, so the host does not need a registry login. `box/frontends/docker-compose.yml` still runs stock `dessalines/lemmy-ui:0.19.22`.
+- **Patches in the image:**
+  1. `fetch_link_metadata` skips non-2xx HTTP responses, so Cloudflare 403 challenge pages cannot store `"Just a moment..."` as `embed_title`, `embed_description`, or `embed_video_url`. Callers already treat a failed fetch as missing metadata. Posts that already stored a challenge title are not rewritten.
+  2. `r.community_aggregates_activity` and `r.site_aggregates_activity` use `now()::timestamp` instead of `'now'::timestamp` in `utils.sql`, plus migration `2026-12-27-180000_fix_aggregates_activity_now` so Lemmy reapplies schema `r` on the first start of this image. That is the same change as section 1. The patched `md5(prosrc)` values are unchanged, so `reapply-now-fix.sh` and `lemdroid-patch-check` keep treating the functions as patched.
+- **Why:** Stock 0.19.22 stores challenge-page titles as link previews, and still ships the frozen `'now'::timestamp` bodies. The database hook in section 1 already patched the live functions; the fork makes both fixes part of the binary and schema that Lemmy itself applies.
+- **Checker:** `lemdroid-patch-check` does not inspect the Docker image name. Confirm the running image with `docker compose images` in `/root/lemmy`. Section 1's function checksums still apply after this image recreates schema `r`.
+- **Hook:** Keep the section 1 reapply cron. After this image starts, the migration recreates schema `r` from the patched `utils.sql`, so the hook should see `patched` and do nothing. If schema `r` is later recreated from unpatched stock SQL, the hook still restores `now()::timestamp`.
+- **Undo:** Point `ansible/roles/lemmy/files/docker-compose.yml` back at `dessalines/lemmy:0.19.22` and redeploy the `lemmy` role. Rolling back is not only an image-tag change: this fork records migration `2026-12-27-180000_fix_aggregates_activity_now`, which stock 0.19.22 does not know about. Plan the Diesel migration table before starting the stock image. Link-preview titles already stored from challenge pages stay until those posts are edited or metadata is refetched.
+- **Obsolete when:** Upstream Lemmy ships both fixes (or equivalent) and this instance moves back to a stock image.
 
 ## 1. Lemmy activity functions use now() instead of a frozen 'now' (database, on the server)
 
@@ -21,7 +33,7 @@ Before any Lemmy upgrade, read sections 1 and 2 and remove or refresh those hook
   - community: original `93ae0ba6935c865ab791417ba06fdbd7` → patched `a60f33a66c248ded16263a07bb6a6016`
   - site: original `313d8fa49e71e75cc096708aa8f16ce6` → patched `fa67565ed015aafda650835f706a7387`
 - **Reapply hook:** `/etc/cron.d/lemdroid-now-fix` (every 5 minutes, user `postgres`, flock) runs `/usr/local/lib/lemdroid/reapply-now-fix.sh`, logging to `/var/log/lemdroid-now-fix.log` (logrotate: `/etc/logrotate.d/lemdroid-now-fix`). If the body is already patched, it does nothing. If it matches the original checksum, it reapplies. Anything else writes a `!!!ALERT!!!` line to the log and syslog (tag `lemdroid-now-fix`), exits 2, and does not apply. `reapply-now-fix.sh status` is read-only.
-- **When Lemmy reverts it:** Lemmy 0.19.21 and 0.19.22 re-create schema `r` only when there are pending migrations (an upgrade that ships one), not on a plain restart. 0.19.22 ships no migrations and `replaceable_schema/utils.sql` is byte-identical to 0.19.21, so this patch is unaffected by the 0.19.22 upgrade. A container restart on 20 November 2026 at 15:45 CET kept the patch. A simulated revert at 15:46 CET was re-fixed by the cron at 15:50 CET.
+- **When Lemmy reverts it:** Lemmy 0.19.21 and stock 0.19.22 re-create schema `r` only when there are pending migrations (an upgrade that ships one), not on a plain restart. Stock 0.19.22 ships no migrations and `replaceable_schema/utils.sql` is byte-identical to 0.19.21, so the 0.19.22 upgrade did not touch this patch. The fork image in section 0 ships migration `2026-12-27-180000_fix_aggregates_activity_now` and patched `utils.sql`, so the first start of that image recreates schema `r` with `now()::timestamp` already in place. The reapply hook stays: patched checksums match, so it no-ops; original checksums would still be reapplied. A container restart on 20 November 2026 at 15:45 CET kept the patch. A simulated revert at 15:46 CET was re-fixed by the cron at 15:50 CET.
 - **Undo:**
 
       sudo rm /etc/cron.d/lemdroid-now-fix /etc/logrotate.d/lemdroid-now-fix
@@ -29,7 +41,7 @@ Before any Lemmy upgrade, read sections 1 and 2 and remove or refresh those hook
       sudo -u postgres psql -d lemmy -X -f /tmp/restore-orig.sql
 
   The restore script reads the `.orig.sql` files in `/usr/local/lib/lemdroid/now-fix`. Optionally then remove `/usr/local/lib/lemdroid/now-fix`, `reapply-now-fix.sh`, and the log. To stop Ansible putting them back, remove this role from the playbook.
-- **Obsolete when:** Lemmy upstream stops using `'now'::timestamp` in these functions (check `utils.sql` of the new version; 1.0 rewrote this area, but as of 1.0 beta 3 the frozen-timestamp bug was still present). After an upgrade the hook will ALERT if the body is unknown: compare, then either delete the hook or regenerate the `.patched.sql` files and checksums for the new body.
+- **Obsolete when:** Lemmy upstream stops using `'now'::timestamp` in these functions (check `utils.sql` of the new version; 1.0 rewrote this area, but as of 1.0 beta 3 the frozen-timestamp bug was still present). The fork image in section 0 already carries this SQL change; keep the hook until the instance can no longer recreate schema `r` from an unpatched body. After an upgrade the hook will ALERT if the body is unknown: compare, then either delete the hook or regenerate the `.patched.sql` files and checksums for the new body.
 
 ## 2. Hourly zeroing of stale community `users_active_*` (database and cron, on the server)
 

@@ -2,6 +2,8 @@
 
 Records and installs the local band-aid patches that run on the backend server (lemdroid-ovh) until upstream Lemmy or Photon fixes land. The full inventory, including Cloudflare items this role does **not** manage, is [docs/PATCHES.md](../../../docs/PATCHES.md).
 
+The Lemmy container image is the 0.19.22 fork pinned by the `lemmy` role (`ghcr.io/lemdro-id/lemmy:0.19.22-lemdroid-42f4491`). That image already ships the `now()::timestamp` bodies, so after it recreates schema `r` this role's reapply hook should see the patched checksums and no-op. Keep the hook: `reapply-now-fix.sh` and `lemdroid-patch-check` still key off those `md5(prosrc)` values, and neither inspects the Docker image name.
+
 ## What this role installs
 
 | path | what |
