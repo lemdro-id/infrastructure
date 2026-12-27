@@ -283,7 +283,7 @@ filters:
     - '\b(wear ?os|pixel watch|galaxy watch)\b'
     - '\bandroid (auto|tv|xr)\b'
     - '\b(play store|google play)\b'
-    - '\b(google messages|google wallet|google phone|google contacts)\b'
+    - '\b(google messages|google wallet|google pay|google phone|google contacts)\b'
     - '\b(grapheneos|lineageos|f-?droid|calyxos)\b'
     - '\b(samsung|galaxy|one ui|motorola|razr|xiaomi|oneplus|nothing phone|oppo|vivo|realme|honor|asus|xperia|poco|fairphone)\b'
     - '\b(foldable|feature drop|pixel drop|magic cue)\b'
@@ -308,7 +308,7 @@ filters:
   # Google's own consumer apps/services: relevant unless an exclude below also
   # matches (keeps out Search ads/business, Chrome desktop, Windows/iOS-only).
   include_unless_excluded:
-    - '\bgoogle[ -](assistant|home|nest|health|fit|photos|messages|play|maps|keep|calendar|lens|wallet|phone|contacts|clock|recorder|files|gemini|one|translate|discover)\b'
+    - '\bgoogle[ -](assistant|home|nest|health|fit|photos|messages|play|pay|maps|keep|calendar|lens|wallet|phone|contacts|clock|recorder|files|gemini|one|translate|discover)\b'
     - '\b(gemini|nest|gboard|youtube music)\b'
     # Signal: same app-only match as scoring.penalties.privacy (change F)
     - '\b((?<!\blose )(?<!\blost )(?<!\blosing )(?<!\bloses )(?<!\bcell )(?<!\bgps )(?<!\bturn )(?<!\bweak )(?<!\bstrong )(?<!\bwifi )(?<!\bwi-fi )(?<!\bradio )(?<!\bphone )(?<!\bmobile )(?<!\bno )(?<!\b5g )(?<!\blte )(?<!\btv )(?<!\bbad )(?<!\bpoor )(?<!\bbetter )(?<!\bstop )(?<!\btraffic )(?<!\bclear )(?<!\bmixed )(?<!\bwarning )(?<!\bdistress )(?<!\bbuy )(?<!\bsell )(?<!\bsends )(?<!\bsend )(?<!\bsending )(?-i:Signal)\b(?![''’]?\s*(strength|bars?|booster|loss|issues?|range|coverage|quality|processing|processor|light|lights|amplifier|repeater|jammers?|interference|noise|drops?|towers?|reception)\b)|proton ?(mail|vpn|pass|drive)|tor browser|mullvad|grapheneos|e2ee|spyware|stalkerware)\b'
