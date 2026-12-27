@@ -4790,3 +4790,58 @@ class AndroidAuthorityThumbnailProxyTests(PosterTestCase):
         ):
             self.assertEqual(poster.thumbnail_fetch_url(url), url)
         self.assertEqual(poster.thumbnail_fetch_url(""), "")
+
+
+WALMART_GOOGLE_PAY = (
+    "Walmart adds Google Pay in apps following tap-to-pay rollout in stores"
+)
+
+
+class GooglePayRelevanceTests(PosterTestCase):
+    """2026-12-27: 9to5Google cluster c046, "Walmart adds Google Pay in apps
+    following tap-to-pay rollout in stores", was dropped as not Android-related.
+    Google Wallet was already on the include lists; Google Pay was not.
+    poster.NAMED is clustering only and does not decide relevance."""
+
+    def test_the_walmart_google_pay_headline_is_relevant(self) -> None:
+        it = self.item(WALMART_GOOGLE_PAY, "9to5")
+        self.assertTrue(it.relevant, WALMART_GOOGLE_PAY)
+        to_post, clusters = self.poll([it])
+        self.assertTrue(clusters, self.explain(clusters, to_post))
+        self.assertNotEqual(clusters[0].skip, "not Android-related",
+                            self.explain(clusters, to_post))
+
+    def test_google_pay_stories_are_relevant_like_google_wallet(self) -> None:
+        for title in (
+            WALMART_GOOGLE_PAY,
+            "Google Pay is coming to more merchants",
+            "Google-Pay support arrives at more retailers",
+            "Google Wallet can now store a cash card",
+        ):
+            self.assertTrue(self.item(title).relevant, title)
+        wallet_slug = self.item(
+            "Walmart adds in-app checkout",
+            url="https://9to5google.com/2026/12/27/walmart-google-wallet-apps/",
+        )
+        pay_slug = self.item(
+            "Walmart adds in-app checkout",
+            url="https://9to5google.com/2026/12/27/walmart-google-pay-apps/",
+        )
+        self.assertTrue(wallet_slug.relevant)
+        self.assertTrue(pay_slug.relevant)
+
+    def test_apple_pay_and_generic_tap_to_pay_stay_unrelated(self) -> None:
+        for title in (
+            "Walmart adds Apple Pay in apps following tap-to-pay rollout in stores",
+            "Apple Pay expands to more US retailers",
+            "Walmart adds tap-to-pay in stores",
+            "Contactless payments expand at more grocery chains",
+        ):
+            self.assertFalse(self.item(title).relevant, title)
+            to_post, clusters = self.poll([self.item(title)])
+            self.assertEqual(to_post, [], self.explain(clusters, to_post))
+            self.assertTrue(all(c.skip == "not Android-related" for c in clusters),
+                            self.explain(clusters, to_post))
+
+    def test_google_play_is_still_relevant(self) -> None:
+        self.assertTrue(self.item("Google Play adds a new payments feature").relevant)
