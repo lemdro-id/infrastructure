@@ -195,7 +195,7 @@ ip = string(.client_ip) ?? ""
 
 # Host header is client-controlled: bounded label set
 h = downcase(string(.host) ?? "")
-.host = if includes(["lemdro.id", "l.lemdro.id", "old.lemdro.id"], h) { h } else { "other" }
+.host = if includes(["lemdro.id", "l.lemdro.id", "old.lemdro.id", "p.lemdro.id", "nu.lemdro.id", "photon.lemdro.id"], h) { h } else { "other" }
 
 .source = "nginx"
 .message = (string(.method) ?? "-") + " " + .route + " " + to_string(.status)
