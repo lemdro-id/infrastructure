@@ -1,5 +1,6 @@
-# cloudflared for the remotely-managed Cloudflare Tunnel `lemdroid-ovh` (ingress, DNS and Workers live in
-# Cloudflare, not here). Outbound-only; metrics on 127.0.0.1:20241. Unit file reused from box/frontends/.
+# cloudflared for the remotely-managed Cloudflare Tunnel `lemdroid-ovh` (ingress, DNS and remaining
+# Workers live in Cloudflare, not here). Ingress sends lemdro.id, l., old., p., nu. and photon. to
+# http://127.0.0.1:8088. Outbound-only; metrics on 127.0.0.1:20241. Unit file reused from box/frontends/.
 # A second running connector would share traffic with this one: on a rebuild, keep the old box's
 # cloudflared stopped (or the old box gone) before starting this one.
 

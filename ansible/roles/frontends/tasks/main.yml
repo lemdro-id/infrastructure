@@ -1,6 +1,6 @@
 # Edge nginx + lemmy-ui + mlmym (compose project /root/frontends). Files reused from the repo's box/frontends/.
-# nginx listens on 127.0.0.1:8088 (reached by cloudflared), 127.0.0.1:8089 (Photon static, /srv/photon) and
-# 127.0.0.1:8090 (stub_status for the obs stack).
+# nginx listens on 127.0.0.1:8088 (reached by cloudflared: lemdro.id, p./nu./photon., l., old.),
+# 127.0.0.1:8089 (Photon static, /srv/photon) and 127.0.0.1:8090 (stub_status for the obs stack).
 # nginx.conf lives in a DIRECTORY mount (/root/frontends/nginx -> /etc/nginx/lemdroid), so an Ansible copy (atomic
 # rename) is visible in the running container and a reload picks it up. Every nginx -t/-T/-s against the running
 # container carries -c /etc/nginx/lemdroid/nginx.conf.

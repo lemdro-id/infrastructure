@@ -34,14 +34,14 @@ if [[ -f /etc/cron.d/lemdroid-explore-active-zero && -f /usr/local/lib/lemdroid/
   else ok active-zero-cron "last run ${a}s ago: ${res#NOTICE:  }"; fi
 else bad active-zero-cron "cron file or SQL missing"; fi
 
-# 4. Photon TopWeek bundle on all four hosts
+# 4. Photon TopWeek default on all four hosts (fork build: PUBLIC_DEFAULT_COMMUNITY_SORT in /_app/env.js)
 for h in lemdro.id p.lemdro.id photon.lemdro.id nu.lemdro.id; do
-  idx=$($C -H 'Accept: text/html' "https://$h/explore/communities")
-  js=$($C -w '\n%{http_code} %{content_type}' "https://$h/_app/immutable/nodes/5.CXr6ZXtw.js")
-  meta=${js##*$'\n'}
-  if [[ $idx != *app.BN6IQGtw.js* ]]; then bad "photon-topweek $h" "index.html does not reference app.BN6IQGtw.js (bundle replaced/rolled back?)"
-  elif [[ $meta != "200 "*javascript* || $js != *'||`TopWeek`'* ]]; then bad "photon-topweek $h" "5.CXr6ZXtw.js: $meta"
-  else ok "photon-topweek $h" "index -> app.BN6IQGtw.js, 5.CXr6ZXtw.js TopWeek"; fi
+  env=$($C -w '\n%{http_code} %{content_type}' "https://$h/_app/env.js")
+  meta=${env##*$'\n'}
+  body=${env%$'\n'*}
+  if [[ $meta != "200 "*javascript* ]]; then bad "photon-topweek $h" "/_app/env.js: $meta"
+  elif [[ $body != *'PUBLIC_DEFAULT_COMMUNITY_SORT:"TopWeek"'* ]]; then bad "photon-topweek $h" "/_app/env.js missing PUBLIC_DEFAULT_COMMUNITY_SORT:\"TopWeek\""
+  else ok "photon-topweek $h" "/_app/env.js PUBLIC_DEFAULT_COMMUNITY_SORT:TopWeek"; fi
 done
 
 # 5. Valnet feed proxy

@@ -1,12 +1,12 @@
 # lemdro.id local patches
 
-Deviations from stock Lemmy 0.19.22, Photon v2.4.3, and the roles in this repository, as they run on the backend server (lemdroid-ovh). The Lemmy container is the fork image in section 0 (`ghcr.io/lemdro-id/lemmy:0.19.22-lemdroid-42f4491`).
+Deviations from stock Lemmy 0.19.22, Photon v2.4.3, and the roles in this repository, as they run on the backend server (lemdroid-ovh). The Lemmy container is the fork image in section 0 (`ghcr.io/lemdro-id/lemmy:0.19.22-lemdroid-42f4491`). Photon is the `lemdro-id/photon` fork build in section 3 (`95ea9f3`, `photon-v2.4.3-lemdroid-95ea9f3`).
 
-Last updated 27 December 2026. The server clock is UTC.
+Last updated 28 December 2026. The server clock is UTC.
 
 Check everything that lives on the server with `sudo lemdroid-patch-check` (read-only; exits non-zero if anything has drifted). Cloudflare-only items are documented here and are **not** installed, updated, or checked by Ansible or by that script. Change them in the Cloudflare dashboard or API.
 
-The `lemmy` role pins the fork image in section 0. The `lemdroid_patches` role installs sections 1 and 2: the SQL and scripts, logrotate, the checker, and — only when `lemdroid_start_services` is true — the cron jobs, plus a one-shot apply of the now() fix. The Photon Explore patch (section 3) is recorded under `ansible/roles/lemdroid_patches/photon/` but is not deployed by the playbook. AndroidNews v2 and the Valnet feed-proxy Worker source (sections 4 and 5) are managed by the `androidnews` role.
+The `lemmy` role pins the fork image in section 0. The `lemdroid_patches` role installs sections 1 and 2: the SQL and scripts, logrotate, the checker, and — only when `lemdroid_start_services` is true — the cron jobs, plus a one-shot apply of the now() fix. The Photon fork (section 3) is built by `ansible/scripts/build-photon.sh` and unpacked by the `photon` role; `ansible/roles/lemdroid_patches/photon/` keeps the 20 November 2026 hand-patch as a historical record. AndroidNews v2 and the Valnet feed-proxy Worker source (sections 4 and 5) are managed by the `androidnews` role.
 
 Before any Lemmy upgrade, read sections 0, 1 and 2 and remove or refresh those hooks so they do not run against a new schema.
 
@@ -62,17 +62,18 @@ Before any Lemmy upgrade, read sections 0, 1 and 2 and remove or refresh those h
 - **Not covered:** remote communities keep stale counts. Active and Hot community sorts are still a `hot_rank = 0` tie (a Lemmy 0.19 bug).
 - **Obsolete when:** Lemmy writes zeros for quiet communities itself (this was fixed in the 1.0 betas but not backported to 0.19). Remove the cron before any schema-changing upgrade. The script stops on error, so it will not write bad data, but it will log errors every hour until removed.
 
-## 3. Photon Explore default sort TopWeek (build patch; server and Cloudflare Worker)
+## 3. Photon fork: Explore default sort TopWeek and applicant email (static build on the server)
 
-- **What:** Photon v2.4.3 has no setting for the Explore default sort (`TopDay` is hard-coded). The deployed static build was patched: `|| "TopDay"` → `|| "TopWeek"` in the Explore load function, which meant renaming a chunk and the app entry, updating `index.html` (including its CSP hash) and `service-worker.js` (new cache name `cache-1795088067009-tw1`). The old files were kept so open tabs keep working. `version.json` is unchanged. A unified diff of the deployed build and a source-level script for future builds are in `ansible/roles/lemdroid_patches/photon/` (not deployed by Ansible). Source maps still mention `TopDay`.
-- **Why:** With honest activity counts, TopWeek puts busy communities first. TopDay was dominated by stale or quiet ones; Active is broken on 0.19.21 (see the notes at the end of section 2).
-- **Where:**
-  - Server: `/srv/photon` (bare lemdro.id, served by frontends-nginx on 127.0.0.1:8089), installed 20 November 2026, 15:00 CET (Europe/Berlin). Backup: `/root/backup-explore-fix-20261120/srv-photon-before.tgz`.
-  - Cloudflare (not on the server, not managed by Ansible): Worker `lemdroid-photon` (routes `p.`, `nu.`, `photon.`) version `1f4c2b54-c99b-46d1-a4db-e44eb3bf06d3`, deployed 20 November 2026, 14:58 CET. Previous version, for rollback: `f8c14a68-15cb-48f6-9bce-b9cb2143c3dd`.
-- **Undo:**
-  - Server: `sudo tar -C /srv -xzf /root/backup-explore-fix-20261120/srv-photon-before.tgz photon/index.html photon/service-worker.js`
-  - Cloudflare: redeploy Worker `lemdroid-photon` version `f8c14a68-15cb-48f6-9bce-b9cb2143c3dd` at 100%.
-- **Removed by:** a Photon rebuild that skips this hook, or an upstream change that removes TopDay. `ansible/scripts/build-photon.sh` now runs `photon/source-patch.sh` automatically after the commit pin check. That script looks for `TopDay` in `src/routes/explore/+layout.ts` and the build still fails if TopDay is gone. Drop the patch if upstream adds a default-sort setting.
+- **What:** `/srv/photon` is a static build of [lemdro-id/photon](https://github.com/lemdro-id/photon) at `95ea9f3ab089f010f09d8efc536740bf1c27675e` (`photon-v2.4.3-lemdroid-95ea9f3`), based on upstream Photon v2.4.3 (`6609371`). Source: [lemdro-id/photon PR #1](https://github.com/lemdro-id/photon/pull/1), merged into `upstream-v2.4.3` on 28 December 2026. Built with `ADAPTER=static`, `PUBLIC_INSTANCE_URL=lemdro.id` and `PUBLIC_DEFAULT_COMMUNITY_SORT=TopWeek`. Two source patches in the fork:
+  1. Configurable Explore / Communities default sort (`PUBLIC_DEFAULT_COMMUNITY_SORT`). Unset, Photon still defaults to `TopDay`. The lemdro.id build sets `TopWeek`, which appears in `/_app/env.js` as `PUBLIC_DEFAULT_COMMUNITY_SORT:"TopWeek"`.
+  2. Registration applications show the applicant email (`creator_local_user.email`) and a Verified / Unverified badge from `email_verified`.
+- **Why:** With honest activity counts, TopWeek puts busy communities first. TopDay was dominated by stale or quiet ones; Active is broken on 0.19.21 (see the notes at the end of section 2). Showing applicant email and verification status lets admins spot unverified or alias accounts.
+- **Where:** `/srv/photon` on lemdroid-ovh, served by frontends-nginx on 127.0.0.1:8089. Box nginx on 127.0.0.1:8088 proxies `lemdro.id` (browser UI), `p.lemdro.id`, `nu.lemdro.id` and `photon.lemdro.id` to that static build. Those four hostnames reach the box through Cloudflare Tunnel `lemdroid-ovh` (`31b26b72-69ab-47f8-9220-a7c7253d1f3f`, config v6). Deployed 28 December 2026.
+- **Checker:** `lemdroid-patch-check` (`photon-topweek`) fetches `https://$h/_app/env.js` for `lemdro.id`, `p.lemdro.id`, `photon.lemdro.id` and `nu.lemdro.id`, requires HTTP 200 and a `javascript` content-type, and requires the body to contain `PUBLIC_DEFAULT_COMMUNITY_SORT:"TopWeek"`.
+- **Build:** `ansible/scripts/build-photon.sh` clones the fork, checks out `95ea9f3`, and fails if `_app/env.js` lacks `PUBLIC_INSTANCE_URL:"lemdro.id"` or `PUBLIC_DEFAULT_COMMUNITY_SORT:"TopWeek"`. The `photon` role unpacks the tarball only when `/srv/photon` is empty.
+- **Undo:** rebuild without `PUBLIC_DEFAULT_COMMUNITY_SORT=TopWeek` (Explore falls back to `TopDay`) or check out a different fork commit, then replace `/srv/photon`. Routing `p.` / `nu.` / `photon.` back to Worker `lemdroid-photon` would also need the deleted zone routes, the previous DNS records, and tunnel ingress restored in Cloudflare; the unrouted Worker script was left in the account as rollback of that old hosting.
+- **Obsolete when:** upstream Photon ships `PUBLIC_DEFAULT_COMMUNITY_SORT` (or equivalent) and applicant email on registration applications, and this instance moves back to a stock build.
+- **Historical (20 November 2026):** until 28 December 2026, TopWeek was a hand-patch of the stock static bundle (`|| "TopDay"` → `|| "TopWeek"`), which renamed chunk `5.CXr6ZXrI.js` to `5.CXr6ZXtw.js` and entry `app.BN6IQGoV.js` to `app.BN6IQGtw.js`. Bare `lemdro.id` served that build from `/srv/photon` (installed 20 November 2026, 15:00 CET). `p.`, `nu.` and `photon.` were Cloudflare Worker `lemdroid-photon` version `1f4c2b54-c99b-46d1-a4db-e44eb3bf06d3` (deployed 20 November 2026, 14:58 CET); previous Worker version `f8c14a68-15cb-48f6-9bce-b9cb2143c3dd`. The unified diff and `source-patch.sh` for that hand-patch remain in `ansible/roles/lemdroid_patches/photon/`. Backup of the pre-patch `/srv/photon`: `/root/backup-explore-fix-20261120/srv-photon-before.tgz`.
 
 ## 4. Valnet feed proxy for AndroidNews (Cloudflare Worker and bot config)
 
@@ -101,7 +102,8 @@ Before any Lemmy upgrade, read sections 0, 1 and 2 and remove or refresh those h
 
 - `lemdroid-alexandrite`: Alexandrite revision 452a180 (live 0.8.20) plus an `adapter-static` patch to `svelte.config.js` so it can build as static files (upstream has no static adapter). Removed by any Alexandrite rebuild without that patch.
 - `lemdroid-voyager`: stock Voyager 2.49.1 files plus `_config` with `customServers: ["lemdro.id"]` (normal config, listed for completeness).
-- All three Workers have hand-written `_headers` (immutable `/_app` or `/assets`; no-cache for index, env, version, and the service worker).
+- Both remaining frontend Workers have hand-written `_headers` (immutable `/_app` or `/assets`; no-cache for index, env, version, and the service worker).
+- Photon is no longer a Worker: since 28 December 2026, `p.`, `nu.` and `photon.` are tunnel hosts served from `/srv/photon` (section 3). Worker `lemdroid-photon` remains in the Cloudflare account with no zone routes.
 - None of the Worker builds, routes, or rules are managed by Ansible yet (a "Cloudflare as code" follow-up).
 
 ## 9. Server leftovers from the Fly retirement (not active; safe to delete when convenient)

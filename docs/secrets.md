@@ -10,4 +10,4 @@ Nothing in this repo contains secret values.
 | Backend server: PostgreSQL | role passwords |
 | Cloudflare | account API tokens (held by operators, not on the server) |
 
-Frontends (nginx, lemmy-ui, mlmym, and the Workers) need no secrets.
+Frontends (nginx, lemmy-ui, mlmym, Photon static files, and the remaining Workers) need no secrets.
