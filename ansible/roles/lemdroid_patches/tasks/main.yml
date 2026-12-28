@@ -1,7 +1,8 @@
 # Local band-aid patches on lemdroid-ovh (now() fix, stale active-count zeroing, patch checker).
 # Full inventory: docs/PATCHES.md. Cron jobs (and a one-shot now() apply) are installed only with
 # lemdroid_start_services, same guard as androidnews, so a configuration-only run cannot start them.
-# The Photon Explore TopWeek patch lives in photon/ and is not deployed by this role.
+# photon/ keeps the 20 November 2026 hand-patched TopWeek bundle as a historical record.
+# Current TopWeek comes from the lemdro-id/photon fork build in /srv/photon, not from this role.
 
 - name: /usr/local/lib/lemdroid
   ansible.builtin.file:

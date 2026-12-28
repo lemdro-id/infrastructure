@@ -72,9 +72,10 @@ postgres_databases:
   - {name: lemmy, owner: lemmy}
   - {name: pictrs, owner: pictrs}
 
-# Photon static build for bare lemdro.id (served by box nginx from /srv/photon).
+# Photon static build for lemdro.id, p., nu. and photon. (served by box nginx from /srv/photon).
+# Fork: lemdro-id/photon @ 95ea9f3 (photon-v2.4.3-lemdroid-95ea9f3).
 # Build with scripts/build-photon.sh on any machine with Docker; pass the resulting tarball path.
-photon_version: v2.4.3
+photon_version: v2.4.3-lemdroid-95ea9f3
 photon_build_archive: ""
 
 # obs P2 (docs/grafana-access.md), enabled 2026-11-24 with Cole's OK: read-only Grafana gateway (obs-vmauth on

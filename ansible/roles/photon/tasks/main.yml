@@ -1,6 +1,6 @@
-# Photon (frontend for bare lemdro.id) as a static build in /srv/photon, served by box nginx.
-# Built off-box by scripts/build-photon.sh (Photon {{ photon_version }}, ADAPTER=static, lemdro.id PUBLIC_* values).
-# The same build is what the Cloudflare Worker `lemdroid-photon` serves on p./nu./photon.
+# Photon (frontend for lemdro.id, p., nu. and photon.) as a static build in /srv/photon, served by box nginx.
+# Built off-box by scripts/build-photon.sh (lemdro-id/photon {{ photon_version }}, ADAPTER=static,
+# PUBLIC_INSTANCE_URL=lemdro.id, PUBLIC_DEFAULT_COMMUNITY_SORT=TopWeek).
 
 - name: Is a Photon build present? (read-only)
   ansible.builtin.stat:
