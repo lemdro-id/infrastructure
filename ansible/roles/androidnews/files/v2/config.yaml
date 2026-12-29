@@ -274,6 +274,11 @@ synonyms:
   foldable: ['wide foldable', 'wide-body foldable', 'book-style foldable']
   ssc: ['social security cards?']
   ytpremium: ['youtube premium family', 'youtube premium', 'ad-free youtube']
+  # 2026-12-29: 9to5 "cyber intrusion ... code stolen" and Android Headlines
+  # "Attacker Stole ... Holiday Breach" share Gemini + Carbon + Hydrogen, but
+  # stole/stolen and intrusion/breach kept token cosine under tok_alone.
+  stolen: ['stolen', 'stole', 'steal(?:s|ing)?']
+  breach: ['breaches', 'breached', 'breach', 'cyber[- ]?intrusions?', 'cyber[- ]?attacks?']
 
 filters:
   # Non-official items must match one of these (title or URL) to be relevant.

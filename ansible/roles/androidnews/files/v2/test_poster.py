@@ -4845,3 +4845,71 @@ class GooglePayRelevanceTests(PosterTestCase):
 
     def test_google_play_is_still_relevant(self) -> None:
         self.assertTrue(self.item("Google Play adds a new payments feature").relevant)
+
+
+GEMINI_BREACH_9TO5 = (
+    "Google suffers 'cyber intrusion' over Christmas, Gemini Carbon & Hydrogen code stolen"
+)
+GEMINI_BREACH_AH = (
+    "Google Confirms an Attacker Stole Gemini 4 Hydrogen and Carbon Code in a Holiday Breach"
+)
+GEMINI_FEATURE_QUICK_SHARE = "Google Gemini could soon let you send files over Quick Share"
+
+
+class GeminiBreachAiFeatureTests(PosterTestCase):
+    """2026-12-29: c158 / c162. Bare Gemini took the ai_feature -2 on a
+    code-theft story, and the two headlines stayed in separate clusters."""
+
+    def test_security_incident_headlines_clear_ai_feature(self) -> None:
+        for title in (GEMINI_BREACH_9TO5, GEMINI_BREACH_AH):
+            it = self.item(title)
+            self.assertNotIn("ai_feature", it.flags, title)
+        for title in (
+            "Hackers stole Gemini source code in a weekend breach",
+            "Gemini app hacked; user chats compromised",
+            "Google confirms a cyberattack leaked Gemini Carbon source code",
+            "Data leak of Gemini source code after holiday intrusion",
+        ):
+            self.assertNotIn("ai_feature", self.item(title).flags, title)
+
+    def test_ordinary_gemini_feature_headlines_still_take_ai_feature(self) -> None:
+        for title in (
+            GEMINI_FEATURE_QUICK_SHARE,
+            "The Gemini app is now available on lower-memory Android devices",
+            "Gemini Live now lets you type and talk in the same chat",
+            "This Gemini hack lets you send files over Quick Share",
+        ):
+            flags = self.item(title).flags
+            self.assertIn("ai_feature", flags, title)
+            self.assertEqual(flags["ai_feature"].lower(), "gemini", title)
+        fluff = self.cluster([self.item(GEMINI_FEATURE_QUICK_SHARE, "9to5")])
+        self.assertIn("ai_feature", fluff.flags)
+        self.assertEqual(fluff.flags["ai_feature"].lower(), "gemini")
+
+    def test_the_two_breach_headlines_cluster_and_clear_the_floor(self) -> None:
+        items = [
+            self.item(GEMINI_BREACH_9TO5, "9to5", published=self.now - timedelta(hours=2)),
+            self.item(GEMINI_BREACH_AH, "androidheadlines",
+                      published=self.now - timedelta(hours=1.5)),
+        ]
+        sim = poster.prepare(items, self.cfg)
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        self.assertEqual(len(clusters), 1, [([it.title for it in cl.items], cl.outlets)
+                                            for cl in clusters])
+        poster.score_cluster(clusters[0], self.cfg, self.now)
+        cl = clusters[0]
+        self.assertEqual(sorted(cl.outlets), ["9to5", "androidheadlines"])
+        self.assertNotIn("ai_feature", cl.flags)
+        self.assertEqual(cl.score, 4.0)
+        self.assertEqual(cl.breakdown[0], "2 outlet(s) x2.0")
+
+    def test_unrelated_breach_and_theft_headlines_stay_split(self) -> None:
+        items = [
+            self.item("Pixel 11 data breach exposes user emails", "9to5"),
+            self.item("Samsung Galaxy S26 stolen from a store display", "androidheadlines"),
+            self.item("LastPass suffers a data breach affecting Android users", "authority-media"),
+            self.item(GEMINI_BREACH_9TO5, "gsmarena"),
+        ]
+        sim = poster.prepare(items, self.cfg)
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        self.assertEqual(len(clusters), 4, [([it.title[:50] for it in cl.items]) for cl in clusters])

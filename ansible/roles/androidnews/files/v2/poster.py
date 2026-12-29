@@ -999,6 +999,23 @@ AI_FEATURE_COMPETITORS = re.compile(
     re.I,
 )
 
+# Gemini (or another AI product) as the object of a breach/theft is real
+# news, not an AI-feature announcement. Bare "hack" is omitted: Android
+# headlines use it for tips ("this Gemini hack lets you...").
+AI_FEATURE_SECURITY_INCIDENT = re.compile(
+    r"\b(?:"
+    r"breach(?:ed|es)?|"
+    r"hacked|hackers?|"
+    r"cyber[- ]?intrusions?|cyber[- ]?attacks?|"
+    r"attackers?|"
+    r"stole|stolen|steal(?:s|ing)?|"
+    r"compromised|"
+    r"(?:data|security|source[- ]code)\s+leaks?|"
+    r"leaks?\s+(?:of\s+)?(?:the\s+)?(?:source[- ]?)?code"
+    r")\b",
+    re.I,
+)
+
 # "leak" is a hard rumor signal except in software/security "memory/data leak".
 RUMOR_LEAK_WORD = re.compile(r"\bleak(?:s|ed|er)?\b", re.I)
 RUMOR_LEAK_FALSE_POSITIVE = re.compile(
@@ -1165,6 +1182,11 @@ class Classifier:
             hit = item.flags["ai_feature"]
             if re.search(r"\bgemini\b", hit, re.I) and AI_FEATURE_COMPETITORS.search(hay):
                 del item.flags["ai_feature"]
+        # 2026-12-29: 9to5 and Android Headlines covered a Gemini Carbon /
+        # Hydrogen code theft. Bare "Gemini" took the -2 and both clusters
+        # sat at 0.0. A security-incident headline is not AI-feature fluff.
+        if "ai_feature" in item.flags and AI_FEATURE_SECURITY_INCIDENT.search(hay):
+            del item.flags["ai_feature"]
         for p in self.bonus_res:
             # First hit that is not a hedged "could debut" (that one earns no +1).
             m = next((m for m in p.finditer(hay) if not _hedged_debut(hay, m)), None)
