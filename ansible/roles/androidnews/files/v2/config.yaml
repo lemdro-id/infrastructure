@@ -8,11 +8,11 @@ password_env: ANDROIDNEWS_PASSWORD
 community: android
 state_file: state-v2.json      # separate from v1's state.json so rollback is clean
 
-# Brand-community routing. Deploying this config does nothing until flipped:
+# Brand-community routing. Enabled 2026-12-30 (Cole; ijeff approved in admin chat).
 # !android scoring, floor, caps, and stories stay the same either way.
 # A story that qualifies for !android posts only there. Everything else may
 # go to the single most specific matching route below.
-routes_enabled: false
+routes_enabled: true
 route_defaults:
   min_score: 2.0
   daily_cap: 3                 # rolling 24h, per community
