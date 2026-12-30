@@ -695,9 +695,20 @@ class FramingTests(PosterTestCase):
             "lowest price of the year on this Pixel",
             "lowest-ever price on this Pixel",
             "Pixel buds are 20% off today",
+            "Google Pixel sale brings boosted trade-ins and 12 months of financing",
+            "Holiday sale on Galaxy Buds",
+            "Pixel trade-in offer ends Sunday",
+            "Save $200 on the Pixel 11",
         ]
         for title in deals:
             self.assertIn("deal", self.flags(title), title)
+        for title in (
+            "Pixel wholesale shipments rose in November",
+            "Galaxy S26 sales figures beat estimates",
+            "Pixel 11 resale value holds after launch",
+            "Samsung’s Galaxy S25 series could face a US sales ban over a camera patent",
+        ):
+            self.assertNotIn("deal", self.flags(title), title)
         # 2026-12-16: a bare "deal" counts only with shopping context nearby.
         for title in (
             "today's deals on Pixel phones",
@@ -4984,6 +4995,15 @@ class AppleOnlyRelevanceTests(PosterTestCase):
         ):
             self.assertTrue(self.item(title).relevant, title)
 
+    def test_android_googlebook_and_chromeos_are_not_apple_only(self) -> None:
+        for title in (
+            "Anthropic's device screening controversy extends to Claude's Android and iOS apps",
+            "You can now dual boot Googlebook OS and macOS",
+            "ChromeOS and macOS get the same password manager update",
+            "Chromebook owners can now run the new iPad app",
+        ):
+            self.assertFalse(poster.is_apple_only_story(title), title)
+
 
 class BrandRouteTests(PosterTestCase):
     """Sub-!android stories can go to one brand community when routes_enabled."""
@@ -5030,6 +5050,8 @@ class BrandRouteTests(PosterTestCase):
         self.assertEqual(raw["route_defaults"]["min_score"], 2.0)
         self.assertEqual(raw["route_defaults"]["daily_cap"], 3)
         self.assertEqual(raw["route_defaults"]["rumor_penalty"], -1.0)
+        self.assertEqual(raw["route_defaults"]["max_age_hours"], 12)
+        self.assertEqual(raw["route_defaults"]["min_gap_minutes"], 90)
         by_id = {r["id"]: r for r in raw["routes"]}
         self.assertEqual(by_id["googlepixel"]["daily_cap"], 2)
         for name in ("oneplus", "motorola", "xiaomi", "nothing", "sony"):
@@ -5134,3 +5156,59 @@ class BrandRouteTests(PosterTestCase):
         else:
             self.assertEqual(brand, [], self.explain(clusters, to_post))
             self.assertIn("ambiguous", clusters[0].route_decision)
+
+    def test_stale_brand_story_is_not_routed(self) -> None:
+        title = "Galaxy S27 Ultra leak shows a new camera"
+        old = self.now - timedelta(hours=13)
+        items = [
+            self.item(title, "9to5", published=old),
+            self.item(title, "yahoo", published=old),
+        ]
+        to_post, clusters = self.poll_routes(items)
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertIn("stale", clusters[0].route_decision)
+
+    def test_brand_min_gap_from_state(self) -> None:
+        title = "Galaxy S27 Ultra leak shows a new camera"
+        items = [self.item(title, "9to5"), self.item(title, "yahoo")]
+        recent = self.brand_posts("samsung", 1)
+        recent[0]["posted_at"] = (self.now - timedelta(minutes=30)).isoformat()
+        recent[0]["when"] = recent[0]["posted_at"]
+        to_post, clusters = self.poll_routes(items, posted=recent)
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertIn("min gap", clusters[0].route_decision)
+
+    def test_one_brand_post_per_community_per_poll(self) -> None:
+        a = "Galaxy S27 Ultra leak shows a new camera"
+        b = "One UI 9.5 leak shows a new lock screen"
+        items = [
+            self.item(a, "9to5"), self.item(a, "yahoo"),
+            self.item(b, "9to5"), self.item(b, "yahoo"),
+        ]
+        to_post, clusters = self.poll_routes(items)
+        samsung = [c for c in to_post if c.community == "samsung"]
+        self.assertEqual(len(samsung), 1, self.explain(clusters, to_post))
+        held = [c for c in clusters if c not in to_post and "one brand post" in (c.route_decision or "")]
+        self.assertTrue(held, self.explain(clusters, to_post))
+
+    def test_mixed_android_ios_story_does_not_route_to_apple(self) -> None:
+        title = "Anthropic's device screening controversy extends to Claude's Android and iOS apps"
+        self.assertFalse(poster.is_apple_only_story(title), title)
+        to_post, clusters = self.poll_routes([self.item(title, "9to5")])
+        self.assertFalse(any(c.community == "apple" for c in to_post),
+                         self.explain(clusters, to_post))
+
+    def test_googlebook_macos_dual_boot_is_not_apple_only(self) -> None:
+        title = "You can now dual boot Googlebook OS and macOS"
+        self.assertFalse(poster.is_apple_only_story(title), title)
+        to_post, clusters = self.poll_routes([self.item(title, "9to5")])
+        self.assertFalse(any(c.community == "apple" for c in to_post),
+                         self.explain(clusters, to_post))
+
+    def test_pixel_sale_is_excluded_from_googlepixel(self) -> None:
+        title = "Google Pixel sale brings boosted trade-ins and 12 months of financing"
+        it = self.item(title, "9to5")
+        self.assertIn("deal", it.flags, title)
+        to_post, clusters = self.poll_routes([it])
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertIn("excluded (deal)", clusters[0].route_decision)

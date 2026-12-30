@@ -18,6 +18,8 @@ route_defaults:
   daily_cap: 3                 # rolling 24h, per community
   rumor_penalty: -1.0          # softer than scoring.penalties.rumor (-2.5)
   rumor_single_source_extra: 0.0
+  max_age_hours: 12            # same as schedule.ordinary_max_age_hours; newest article
+  min_gap_minutes: 90          # per community; also one brand post per community per poll
   enabled: true
   specificity: 10
 routes:
@@ -263,6 +265,12 @@ scoring:
         - '\bpay you\s+(?:\$|usd\s*)\d+'
         - '\b(?:get|gets|getting|earn|earns|win|wins|claim|claims|receive|receives|giveaway|bonus|complimentary)\b(?:\s+\S+){0,12}\s+(?:cash|gift)\s+cards?\b'
         - '\$(?:\d[\d,]*)(?:\s+\S+){0,6}\s+(?:cash|gift)\s+cards?\b'
+        # 2026-12-30: "Google Pixel sale brings boosted trade-ins" reached
+        # !googlepixel because only "on sale" / "flash sale" were deal phrases.
+        # Bare sale/sales is a deal unless it is a sales ban or sales figures.
+        # wholesale and resale do not match \bsales?\b.
+        - '\bsales?\b(?!\s+(?:ban|figures?|numbers?|data|reports?|estimates?|forecasts?|volume|rankings?|tax))'
+        - '\btrade[- ]?ins?\b'
     sponsored:
       points: -10
       patterns: ['\b(sponsored|partner content|advertorial|presented by|in partnership with)\b', '\(ad\)']
