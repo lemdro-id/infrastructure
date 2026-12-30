@@ -763,6 +763,8 @@ class Item:
     bonus: dict[str, str] = field(default_factory=dict)
     relevant: bool = True
     apple_only: bool = False  # Apple-product subject; kept for the apple route
+    # Empty: may feed !android. Non-empty: only those brand routes (e.g. apple).
+    routes_only: tuple[str, ...] = ()
     primary_links: set[str] = field(default_factory=set)
     image: str = ""  # article image URL from the feed, if any
 
@@ -914,6 +916,7 @@ def make_item(source: dict, title: str, url: str, published: datetime | None, bo
         priority=int(source.get("priority") or 1),
         links=links,
         image=absolute_http_url(image),
+        routes_only=source_routes_only(source),
     )
 
 
@@ -1113,7 +1116,18 @@ APPLE_ONLY_PRODUCT = re.compile(
     r"airpods(?:\s+(?:pro|max))?|"
     r"vision\s+pro|"
     r"ios|"
-    r"apple\s+intelligence"
+    r"apple\s+intelligence|"
+    r"apple\s+accounts?|"
+    r"icloud|"
+    r"app\s+store|"
+    r"apple\s+pay|"
+    r"siri|"
+    r"safari|"
+    r"apple\s+tv|"
+    r"homepods?|"
+    r"imessage|"
+    r"facetime|"
+    r"apple"
     r")\b",
     re.I,
 )
@@ -1161,6 +1175,23 @@ def is_apple_only_story(title: str) -> bool:
         return False
     stripped = APPLE_ONLY_SUPPLIER.sub(" ", text)
     return not APPLE_ONLY_ANDROID_SUBJECT.search(stripped)
+
+
+def source_routes_only(source: dict) -> tuple[str, ...]:
+    """Brand-route ids this source may feed. Empty means !android as usual."""
+    raw = source.get("routes_only") or ()
+    if isinstance(raw, str):
+        raw = [raw]
+    return tuple(str(x).strip() for x in raw if str(x).strip())
+
+
+def item_feeds_android(item: Item) -> bool:
+    """False when the source is limited to brand routes such as apple."""
+    return (not item.routes_only) or ("android" in item.routes_only)
+
+
+def items_share_route_scope(a: Item, b: Item) -> bool:
+    return tuple(sorted(a.routes_only)) == tuple(sorted(b.routes_only))
 
 
 # "X is building / working on / testing Y ... and you can try it now": the thing
@@ -1265,6 +1296,7 @@ class Classifier:
                     continue
                 item.bonus[m.group(0).lower()] = p.pattern
         src = self.source_cfg.get(item.source_id, {})
+        item.routes_only = source_routes_only(src) or item.routes_only
         need = src.get("require_pattern")
         if need and not re.search(need, f"{item.title} {item.url}", re.I):
             item.relevant = False
@@ -1281,6 +1313,12 @@ class Classifier:
         # reads apple_only and can keep the story when routes_enabled is true.
         item.apple_only = is_apple_only_story(item.title)
         if item.relevant and item.apple_only:
+            item.relevant = False
+        # Apple-only outlets (routes_only: [apple]) never feed !android, even
+        # when the headline is generic or names Android. Mixed headlines from
+        # those sites stay out of !android; the apple route still sees them
+        # only when is_apple_only_story is true.
+        if not item_feeds_android(item):
             item.relevant = False
         # Outbound links to primary/official pages (layer-1 matching).
         own = urllib.parse.urlparse(item.norm_url).netloc
@@ -1465,6 +1503,10 @@ def cluster_items(items: list[Item], sim: Similarity, cfg: dict) -> list[Cluster
         # Exact URL duplicates (same article in two feeds of one outlet) always join.
         best, best_s, best_why = None, 0.0, ""
         for cl in clusters:
+            # Apple-only sources stay in their own clusters so they cannot
+            # corroborate or supply a link for !android.
+            if cl.items and not items_share_route_scope(it, cl.items[0]):
+                continue
             if it.norm_url in cl.all_urls:
                 best, best_s, best_why = cl, 9.9, "same url"
                 break
@@ -1653,6 +1695,9 @@ def merge_lead_noun_clusters(clusters: list[Cluster], window: timedelta, sim: An
         for j in range(i + 1, len(clusters)):
             if blocked[j]:
                 continue
+            if (clusters[i].items and clusters[j].items
+                    and not items_share_route_scope(clusters[i].items[0], clusters[j].items[0])):
+                continue
             why = None
             for ia in clusters[i].items:
                 for ib in clusters[j].items:
@@ -1731,9 +1776,12 @@ def google_platform_hit(cl: Cluster, cfg: dict) -> str | None:
 def score_cluster(cl: Cluster, cfg: dict, now: datetime, *, apply_solo: bool = True) -> None:
     sc = cfg["scoring"]
     pen_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
-    outlets = sorted({i.outlet for i in cl.items if not i.official})
+    # routes_only sources never corroborate !android. A cluster of only those
+    # items still scores its own outlets so the apple route can use the score.
+    scored = [i for i in cl.items if item_feeds_android(i)] or list(cl.items)
+    outlets = sorted({i.outlet for i in scored if not i.official})
     cl.outlets = outlets
-    cl.official = any(i.official for i in cl.items)
+    cl.official = any(i.official for i in scored)
     parts: list[str] = []
     s = float(sc["per_outlet"]) * len(outlets)
     parts.append(f"{len(outlets)} outlet(s) x{sc['per_outlet']}")
@@ -1741,7 +1789,7 @@ def score_cluster(cl: Cluster, cfg: dict, now: datetime, *, apply_solo: bool = T
         s += float(sc["official_bonus"])
         parts.append(f"official +{sc['official_bonus']}")
     kws = {}
-    for i in cl.items:
+    for i in scored:
         kws.update(i.bonus)
     if kws:
         kb = min(len(kws) * float(sc["keyword_bonus"]["points_each"]), float(sc["keyword_bonus"]["max"]))
@@ -2004,7 +2052,8 @@ def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
     !android never posts them, but the apple route still needs their URL."""
     sc = cfg["scoring"]
     pen_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
-    postable = [i for i in cl.items if i.role == "post" and (i.relevant or route_link)]
+    postable = [i for i in cl.items if i.role == "post" and (i.relevant or route_link)
+                and (route_link or item_feeds_android(i))]
     cited = Counter(l for i in cl.items for l in i.primary_links)
     # 2026-12-15 (Mistake Not): a major outlet's article beats the official or
     # cited primary page. blog.google posts have an all-time median score of 3.5
@@ -2946,6 +2995,15 @@ def cluster_is_apple_only(cl: Cluster) -> bool:
     return bool(cl.items) and all(is_apple_only_story(i.title) for i in cl.items)
 
 
+def cluster_allowed_route_ids(cl: Cluster) -> set[str] | None:
+    """None: any enabled route. A set: routes_only sources restrict the cluster."""
+    restricted = [set(i.routes_only) for i in cl.items if i.routes_only]
+    if not restricted:
+        return None
+    allowed = set.intersection(*restricted)
+    return allowed
+
+
 def route_matches_cluster(cl: Cluster, route: dict) -> bool:
     text = cluster_route_text(cl)
     # Apple is Apple-only stories only. Matching "iOS" or "macOS" is not
@@ -3087,7 +3145,12 @@ def apply_brand_routes(
         if hard:
             cl.route_decision = f"skip route: excluded ({', '.join(hard)})"
             continue
-        route, why = pick_route(cl, routes)
+        allowed = cluster_allowed_route_ids(cl)
+        routes_here = routes if allowed is None else [r for r in routes if r["id"] in allowed]
+        if allowed is not None and not routes_here:
+            cl.route_decision = "no brand route: source is limited to disabled routes"
+            continue
+        route, why = pick_route(cl, routes_here)
         if route is None:
             cl.route_decision = f"no brand route: {why}"
             continue
