@@ -39,7 +39,7 @@ routes:
     community: apple
     apple_only: true           # what is_apple_only_story currently drops
     match:
-      - '\b(iphones?|ipads?|ipados|macbooks?|imacs?|macos|apple watch(?:es)?|watchos|airpods|vision pro|ios|apple intelligence)\b'
+      - '\b(iphones?|ipads?|ipados|macbooks?|imacs?|macos|apple watch(?:es)?|watchos|airpods|vision pro|ios|apple intelligence|apple accounts?|icloud|app store|apple pay|siri|safari|apple tv|homepods?|imessage|facetime|apple)\b'
   - id: google
     community: google
     specificity: 5
@@ -432,10 +432,12 @@ filters:
 #  Valnet: Android Police, XDA (verified: valnetinc.com/en/technology)
 #  Authority Media: Android Authority (independent; not Valnet)
 #  Future plc: Android Central; Vox Media: The Verge; Condé Nast: Ars Technica
-#  Yahoo: Engadget; 9to5 network: 9to5Google; GSMArena, PhoneArena, Droid Life,
-#  Android Headlines: independent.
+#  Yahoo: Engadget; 9to5 network: 9to5Google and 9to5Mac; GSMArena, PhoneArena,
+#  Droid Life, Android Headlines, MacRumors, SamMobile: independent.
 # role: post = may be the linked source; corroborate = only counts toward coverage.
 # priority: 2 = preferred link when several outlets have the story.
+# routes_only: [apple] = never feeds !android and never corroborates an
+# !android cluster; items are considered only for the listed brand routes.
 sources:
   # 2026-11-27: /products/android/rss/ returns 301. This is the canonical URL.
   # 2026-11-28: URL is live (200, no redirect) but the Android Keyword tag has
@@ -484,6 +486,18 @@ sources:
   - {id: engadget, name: Engadget, url: 'https://www.engadget.com/rss.xml', outlet: yahoo, role: corroborate, priority: 1, enabled: true}
   - {id: phonearena, name: PhoneArena, url: 'https://www.phonearena.com/feed/news', outlet: phonearena, role: corroborate, priority: 1, enabled: true}
   - {id: androidheadlines, name: Android Headlines, url: 'https://www.androidheadlines.com/feed', outlet: androidheadlines, role: corroborate, priority: 1, enabled: true}
+  # 2026-12-30: brand-community coverage. 9to5Mac and MacRumors are Apple
+  # outlets: routes_only [apple] so a mixed or generic headline cannot reach
+  # !android or corroborate an !android cluster. Same 9to5 owner as 9to5Google.
+  # Feeds checked 2026-12-30 with User-Agent AndroidNewsBot/2.0 (lemdro.id):
+  # 9to5Mac 200, 100 items, newest the same day; MacRumors-All 200, 20 items,
+  # newest the same day. This VM is not the OVH server.
+  - {id: 9to5mac, name: 9to5Mac, url: 'https://9to5mac.com/feed/', outlet: 9to5, role: post, priority: 2, enabled: true, routes_only: [apple]}
+  - {id: macrumors, name: MacRumors, url: 'https://feeds.macrumors.com/MacRumors-All', outlet: macrumors, role: post, priority: 2, enabled: true, routes_only: [apple]}
+  # SamMobile corroborates !android like Droid Life / Android Headlines, and
+  # feeds the samsung route. /news/feed/ was stale (newest Jan 2026); /feed/
+  # returned 200 with 10 items, newest 2026-12-30.
+  - {id: sammobile, name: SamMobile, url: 'https://www.sammobile.com/feed/', outlet: sammobile, role: corroborate, priority: 1, enabled: true}
   # Checked 2026-11-20 and left off: TechCrunch Google tag (few Android items),
   # Android Police main feed (same items as /feed/news/), XDA main (PC-heavy).
   # Reuters/AP have no public RSS any more.

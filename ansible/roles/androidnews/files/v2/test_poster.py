@@ -1367,7 +1367,22 @@ class ConfigTests(PosterTestCase):
         self.assertEqual(lineage["stale_hours"], 2160)
         self.assertTrue(lineage["official"])
         self.assertTrue(lineage["enabled"])
-        self.assertEqual(sum(1 for s in self.cfg["sources"] if s.get("enabled", True)), 21)
+        self.assertEqual(sum(1 for s in self.cfg["sources"] if s.get("enabled", True)), 24)
+        nine_mac = by_id["9to5mac"]
+        self.assertEqual(nine_mac["url"], "https://9to5mac.com/feed/")
+        self.assertEqual(nine_mac["outlet"], "9to5")
+        self.assertEqual(nine_mac["role"], "post")
+        self.assertEqual(nine_mac["priority"], 2)
+        self.assertEqual(nine_mac["routes_only"], ["apple"])
+        macrumors = by_id["macrumors"]
+        self.assertEqual(macrumors["url"], "https://feeds.macrumors.com/MacRumors-All")
+        self.assertEqual(macrumors["outlet"], "macrumors")
+        self.assertEqual(macrumors["routes_only"], ["apple"])
+        sammobile = by_id["sammobile"]
+        self.assertEqual(sammobile["url"], "https://www.sammobile.com/feed/")
+        self.assertEqual(sammobile["role"], "corroborate")
+        self.assertEqual(sammobile["priority"], 1)
+        self.assertFalse(sammobile.get("routes_only"))
 
     def test_role_installs_an_explicit_file_list(self) -> None:
         tasks = yaml.safe_load(TASKS_PATH.read_text())
@@ -5004,6 +5019,32 @@ class AppleOnlyRelevanceTests(PosterTestCase):
         ):
             self.assertFalse(poster.is_apple_only_story(title), title)
 
+    def test_widened_apple_only_headlines(self) -> None:
+        for title in (
+            "New Apple Accounts in California now come with age checks",
+            "What Apple's iCloud link checks could mean for your security",
+            "App Store search ads expand to more countries",
+            "Apple Pay adds a new checkout button in Safari",
+            "Siri can now read your notifications out loud",
+            "HomePod mini gets a software update",
+            "iMessage adds a new edit window",
+            "FaceTime SharePlay comes to more apps",
+            "Apple Wallet's Digital ID feature now more useful in these US states",
+        ):
+            self.assertTrue(poster.is_apple_only_story(title), title)
+            self.assertFalse(self.item(title).relevant, title)
+
+    def test_widened_cross_platform_headlines_are_not_apple_only(self) -> None:
+        for title in (
+            "Apple Music for Android gets a redesign",
+            "iMessage vs RCS: which encryption wins?",
+            "Apple TV app on Google TV adds offline downloads",
+            "Apple Pay comes to Galaxy phones in more markets",
+            "Siri vs Gemini on Pixel phones",
+            "App Store rules now apply to Android sideloading too",
+        ):
+            self.assertFalse(poster.is_apple_only_story(title), title)
+
 
 class BrandRouteTests(PosterTestCase):
     """Sub-!android stories can go to one brand community when routes_enabled."""
@@ -5212,3 +5253,121 @@ class BrandRouteTests(PosterTestCase):
         to_post, clusters = self.poll_routes([it])
         self.assertEqual(to_post, [], self.explain(clusters, to_post))
         self.assertIn("excluded (deal)", clusters[0].route_decision)
+
+
+class AppleSourceAndSamMobileTests(PosterTestCase):
+    """9to5Mac and MacRumors feed only !apple. SamMobile corroborates !android."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg["routes_enabled"] = True
+
+    def poll_routes(self, items, posted=None, lemmy=None, route_records=None, now=None):
+        now = now or self.now
+        sim = poster.prepare(items, self.cfg)
+        state = {"version": 2, "posted": posted or [], "first_seen": {}}
+        return poster.decide(
+            items, self.cfg, state, lemmy or [], now, sim,
+            resolve_primary=False, route_records=route_records or {},
+        )
+
+    def src_item(self, source_id: str, title: str, url: str | None = None,
+                 hours_ago: float = 4) -> poster.Item:
+        src = next(s for s in self.cfg["sources"] if s["id"] == source_id)
+        it = poster.make_item(
+            src, title, url or f"https://example.com/{source_id}/{title[:24]}",
+            self.now - timedelta(hours=hours_ago),
+        )
+        self.clf.classify(it)
+        return it
+
+    def test_apple_source_generic_headline_never_posts_to_android(self) -> None:
+        title = "Google Messages adds a quieter spam folder"
+        for source_id in ("9to5mac", "macrumors"):
+            it = self.src_item(source_id, title, url=f"https://example.com/{source_id}/generic")
+            self.assertFalse(it.relevant, source_id)
+            self.assertFalse(poster.item_feeds_android(it), source_id)
+            to_post, clusters = self.poll([it])
+            self.assertEqual(to_post, [], self.explain(clusters, to_post))
+            self.assertTrue(all(c.skip == "not Android-related" for c in clusters),
+                            self.explain(clusters, to_post))
+            to_post, clusters = self.poll_routes([it])
+            self.assertEqual(to_post, [], self.explain(clusters, to_post))
+            self.assertFalse(any(c.community in ("android", "apple", "google") for c in to_post),
+                             self.explain(clusters, to_post))
+
+    def test_apple_source_apple_only_headline_routes_to_apple(self) -> None:
+        title = "New Apple Accounts in California now come with age checks"
+        items = [
+            self.src_item("9to5mac", title, url="https://9to5mac.com/apple-accounts/"),
+            self.src_item("macrumors", title, url="https://www.macrumors.com/apple-accounts/"),
+        ]
+        self.assertTrue(all(i.apple_only and not i.relevant for i in items))
+        to_post, clusters = self.poll_routes(items)
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].community, "apple")
+        self.assertEqual(sorted(to_post[0].outlets), ["9to5", "macrumors"])
+
+    def test_apple_source_mixed_headline_never_reaches_android(self) -> None:
+        title = "Apple Music for Android gets a redesign"
+        it = self.src_item("9to5mac", title, url="https://9to5mac.com/apple-music-android/")
+        self.assertFalse(poster.is_apple_only_story(title), title)
+        self.assertFalse(it.relevant, title)
+        to_post, clusters = self.poll_routes([it])
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        android = [c for c in to_post if (c.community or "android") == "android"]
+        self.assertEqual(android, [])
+
+    def test_apple_source_does_not_corroborate_android_cluster(self) -> None:
+        title = "Samsung launches Android 17 support"
+        google = self.src_item("9to5google", title, url="https://9to5google.com/android-17/")
+        mac = self.src_item("macrumors", title, url="https://www.macrumors.com/android-17/")
+        self.assertTrue(google.relevant, title)
+        self.assertFalse(mac.relevant, title)
+        to_post, clusters = self.poll([google, mac])
+        android_clusters = [c for c in clusters if any(i.source_id == "9to5google" for i in c.items)]
+        self.assertEqual(len(android_clusters), 1, self.explain(clusters, to_post))
+        cl = android_clusters[0]
+        self.assertEqual(cl.outlets, ["9to5"], self.explain(clusters, to_post))
+        self.assertFalse(any(i.source_id == "macrumors" for i in cl.items),
+                         self.explain(clusters, to_post))
+        mac_clusters = [c for c in clusters if any(i.source_id == "macrumors" for i in c.items)]
+        self.assertEqual(len(mac_clusters), 1, self.explain(clusters, to_post))
+        self.assertEqual(mac_clusters[0].skip, "not Android-related")
+
+    def test_sammobile_clusters_with_other_outlets(self) -> None:
+        title = "Samsung launches Android 17 support"
+        items = [
+            self.src_item("9to5google", title, url="https://9to5google.com/sammobile-cluster/"),
+            self.src_item("sammobile", title, url="https://www.sammobile.com/sammobile-cluster/"),
+        ]
+        self.assertTrue(all(i.relevant for i in items), [i.relevant for i in items])
+        to_post, clusters = self.poll(items)
+        self.assertEqual(len(clusters), 1, self.explain(clusters, to_post))
+        self.assertEqual(sorted(clusters[0].outlets), ["9to5", "sammobile"])
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].community or "android", "android")
+
+    def test_sammobile_samsung_leak_can_route_to_samsung(self) -> None:
+        title = "Galaxy S27 Ultra leak shows a new camera"
+        items = [
+            self.src_item("sammobile", title, url="https://www.sammobile.com/s27-leak/"),
+            self.src_item("9to5google", title, url="https://9to5google.com/s27-leak/"),
+        ]
+        to_post, clusters = self.poll_routes(items)
+        self.assertEqual(len(clusters), 1, self.explain(clusters, to_post))
+        self.assertEqual(sorted(clusters[0].outlets), ["9to5", "sammobile"])
+        self.assertLess(clusters[0].score, 3.0, self.explain(clusters, to_post))
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].community, "samsung")
+
+    def test_widened_apple_only_from_android_outlet_routes_to_apple(self) -> None:
+        title = "What Apple's iCloud link checks could mean for your security"
+        items = [
+            self.item(title, "9to5"),
+            self.item(title, "yahoo"),
+        ]
+        self.assertTrue(all(poster.is_apple_only_story(i.title) for i in items))
+        to_post, clusters = self.poll_routes(items)
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].community, "apple")
