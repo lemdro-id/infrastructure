@@ -4913,3 +4913,70 @@ class GeminiBreachAiFeatureTests(PosterTestCase):
         sim = poster.prepare(items, self.cfg)
         clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
         self.assertEqual(len(clusters), 4, [([it.title[:50] for it in cl.items]) for cl in clusters])
+
+
+IPHONE_20_PRO_SAMSUNG_DISPLAYS = (
+    "The Elec: The iPhone 20 Pro models will use next-gen Samsung displays"
+)
+
+
+class AppleOnlyRelevanceTests(PosterTestCase):
+    """2026-12-30: GSMArena posted the iPhone 20 Pro / Samsung displays
+    headline to !android at 3.0 because include matches Samsung. A user
+    reported it as off-topic. Apple-only stories stay out; supplier names
+    are not Android relevance. Comparisons, switching, cross-platform
+    features, and Samsung/Google stories that mention Apple as a competitor
+    still pass."""
+
+    def test_the_iphone_20_pro_samsung_displays_headline_is_rejected(self) -> None:
+        it = self.item(IPHONE_20_PRO_SAMSUNG_DISPLAYS, "gsmarena")
+        self.assertFalse(it.relevant, IPHONE_20_PRO_SAMSUNG_DISPLAYS)
+        to_post, clusters = self.poll([it])
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertTrue(all(c.skip == "not Android-related" for c in clusters),
+                        self.explain(clusters, to_post))
+
+    def test_apple_only_headlines_with_supplier_mentions_are_rejected(self) -> None:
+        for title in (
+            "Apple reportedly approves use of Samsung's next-gen M17 OLED display for iPhone 20 Pro",
+            "Samsung-made OLED panels headed to iPhone 20 Pro",
+            "Samsung Display to supply iPhone 20 Pro panels",
+            "Apple Watch Series 12 uses a Samsung-made display",
+            "iPhone 20 Pro will use TSMC 2nm chips",
+            "iPhone 18 Pro to use a Qualcomm modem",
+            "iPhone 20 Pro could use BOE OLED panels",
+        ):
+            self.assertFalse(self.item(title).relevant, title)
+            to_post, clusters = self.poll([self.item(title)])
+            self.assertEqual(to_post, [], self.explain(clusters, to_post))
+            self.assertTrue(all(c.skip == "not Android-related" for c in clusters),
+                            self.explain(clusters, to_post))
+
+    def test_android_vs_iphone_comparisons_still_pass(self) -> None:
+        for title in (
+            "Pixel 11 vs iPhone 20: which flagship wins?",
+            "Samsung Galaxy S26 vs iPhone 18 camera test",
+        ):
+            self.assertTrue(self.item(title).relevant, title)
+
+    def test_switching_from_iphone_to_android_still_passes(self) -> None:
+        title = "Why I plan to move from iPhone to Android this year"
+        self.assertTrue(self.item(title).relevant, title)
+
+    def test_cross_platform_features_still_pass(self) -> None:
+        for title in (
+            "RCS encryption now works between Android and iPhone",
+            "Android Quick Share can now send files to iPhone AirDrop",
+            "Google Find Hub will work with Apple Find My on Android",
+            "Apple Music for Android gets a redesign",
+            "Apple TV app for Android adds offline downloads",
+        ):
+            self.assertTrue(self.item(title).relevant, title)
+
+    def test_samsung_and_google_stories_that_mention_apple_as_a_competitor_still_pass(self) -> None:
+        for title in (
+            "Google Pixel 11 takes aim at the iPhone 20",
+            "Galaxy S27 Ultra leak hints at iPhone 18 Pro-like colors, February launch",
+            "Samsung announces huge 200MP camera sensor, but Galaxy S27 Ultra might miss out",
+        ):
+            self.assertTrue(self.item(title).relevant, title)

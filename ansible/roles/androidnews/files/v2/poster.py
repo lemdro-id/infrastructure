@@ -1093,6 +1093,69 @@ PRIVACY_EXPLAINER_START = re.compile(
 PRIVACY_HARDWARE_CLUSTER = re.compile(r"\bprivacy[ -](?:displays?|screens?|modes?)\b", re.I)
 
 
+# 2026-12-30: GSMArena "The Elec: The iPhone 20 Pro models will use next-gen
+# Samsung displays" posted to !android at 3.0 because include matches Samsung.
+# A user reported it as off-topic. When the subject is an Apple product and the
+# title names no Android device, OS, OEM product line, or Google service, a
+# supplier mention (Samsung displays, Samsung-made, TSMC, Qualcomm modem, BOE)
+# is not Android relevance.
+APPLE_ONLY_PRODUCT = re.compile(
+    r"\b(?:"
+    r"iphones?|ipads?|ipados|"
+    r"macbooks?|imacs?|macos|mac(?:\s+(?:mini|studio|pro))?s?|"
+    r"apple\s+watch(?:es)?|watchos|"
+    r"airpods(?:\s+(?:pro|max))?|"
+    r"vision\s+pro|"
+    r"ios|"
+    r"apple\s+intelligence"
+    r")\b",
+    re.I,
+)
+# Supplier / foundry mentions. Stripped before the Android-subject check so
+# "Samsung displays" does not keep an iPhone story relevant.
+APPLE_ONLY_SUPPLIER = re.compile(
+    r"\b(?:"
+    r"samsung[ -]?displays?|"
+    r"samsung[ -]made|"
+    r"samsung(?:'s)?(?:\s+\S+){0,5}\s+(?:displays?|panels?|oleds?|screens?|sensors?|modems?|chips?)|"
+    r"tsmc|"
+    r"qualcomm(?:'s)?(?:\s+\S+){0,3}\s+modems?|"
+    r"boe|"
+    r"lg[ -]?displays?"
+    r")\b",
+    re.I,
+)
+# Android device, OS, OEM / product line, or Google service left after the
+# supplier strip. Bare Samsung / Google still count here: those are
+# competitor mentions, not a panel vendor.
+APPLE_ONLY_ANDROID_SUBJECT = re.compile(
+    r"\b(?:"
+    r"android|aosp|"
+    r"pixels?|galaxy|one\s+ui|wear\s*os|"
+    r"pixel\s+watch|galaxy\s+watch|"
+    r"play\s+store|google\s+play|"
+    r"google(?:\s+(?:messages|wallet|pay|phone|contacts|tv|pixel))?|"
+    r"grapheneos|lineageos|calyxos|f-?droid|"
+    r"samsung|motorola|moto|xiaomi|oneplus|oppo|vivo|realme|honor|"
+    r"asus|xperia|poco|fairphone|huawei|zte|nubia|redmi|iqoo|"
+    r"tecno|infinix|meizu|hmd|razr|nothing\s+phone|cmf|"
+    r"gemini|gboard|youtube\s+music|quick\s+share|nearby\s+share|"
+    r"find\s+hub|chromecast|fitbit|rcs"
+    r")\b",
+    re.I,
+)
+
+
+def is_apple_only_story(title: str) -> bool:
+    """True when the headline is about an Apple product and names no Android
+    device, OS, OEM product line, or Google service as a subject."""
+    text = html.unescape(title or "").replace("\u2019", "'").replace("\u2018", "'")
+    if not APPLE_ONLY_PRODUCT.search(text):
+        return False
+    stripped = APPLE_ONLY_SUPPLIER.sub(" ", text)
+    return not APPLE_ONLY_ANDROID_SUBJECT.search(stripped)
+
+
 # "X is building / working on / testing Y ... and you can try it now": the thing
 # exists and is available, so the soft "in the works" hedge is not a rumor
 # (2026-12-14: AA "Google is building a way to run Android apps on a Mac without
@@ -1205,6 +1268,9 @@ class Classifier:
             item.relevant = any(p.search(hay2) for p in self.include) or (
                 any(p.search(hay2) for p in self.include2) and not any(p.search(hay2) for p in self.exclude2))
         if item.relevant and self.is_oem_pc_story(item.title):
+            item.relevant = False
+        # 2026-12-30: Apple-only headlines that only name an Android supplier.
+        if item.relevant and is_apple_only_story(item.title):
             item.relevant = False
         # Outbound links to primary/official pages (layer-1 matching).
         own = urllib.parse.urlparse(item.norm_url).netloc
