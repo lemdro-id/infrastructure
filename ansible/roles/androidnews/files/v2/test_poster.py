@@ -48,6 +48,8 @@ class HighSim:
 class PosterTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.cfg = yaml.safe_load(CFG_PATH.read_text())
+        # Baseline tests cover !android alone; BrandRouteTests enables routing.
+        self.cfg["routes_enabled"] = False
         poster.set_synonyms(self.cfg.get("synonyms"))
         self.now = datetime(2026, 11, 27, 10, 0, tzinfo=poster.PT).astimezone(timezone.utc)
         self.quiet = datetime(2026, 11, 27, 2, 0, tzinfo=poster.PT).astimezone(timezone.utc)
@@ -5022,9 +5024,9 @@ class BrandRouteTests(PosterTestCase):
             })
         return posts
 
-    def test_config_defaults_keep_routes_off(self) -> None:
+    def test_config_defaults_with_routes_on(self) -> None:
         raw = yaml.safe_load(CFG_PATH.read_text())
-        self.assertFalse(raw.get("routes_enabled"))
+        self.assertTrue(raw.get("routes_enabled"))
         self.assertEqual(raw["route_defaults"]["min_score"], 2.0)
         self.assertEqual(raw["route_defaults"]["daily_cap"], 3)
         self.assertEqual(raw["route_defaults"]["rumor_penalty"], -1.0)

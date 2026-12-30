@@ -63,7 +63,7 @@ When a feed item carries an article image, that URL is sent as Lemmy `custom_thu
 
 ## Routing
 
-`routes_enabled` defaults to **false**, so a deploy posts only to `!android` until that flag is flipped. `!android` scoring, the 3.0 floor, caps, and which stories post there stay the same either way. A story that qualifies for `!android` posts only there.
+`routes_enabled` has been **true** since 2026-12-30. Set it to **false** to post only to `!android`. `!android` scoring, the 3.0 floor, caps, and which stories post there stay the same either way. A story that qualifies for `!android` posts only there.
 
 When the flag is on, each scored cluster that does **not** qualify for `!android` is matched against `config.yaml → routes`. The most specific enabled route wins (`googlepixel` before `google`). Comparisons and other multi-brand ties stay unrouted. Apple-only headlines, which `!android` still drops, can go to `!apple`. Each route has its own `min_score` (default 2.0), rolling 24 h `daily_cap` (default 3; `googlepixel` 2), `enabled` flag, and a softer rumor penalty (default −1.0, and no extra single-source rumor hit) so leaks can land in brand communities. Deals and sponsored posts stay excluded. Dedupe is per target community (same link or same story, human or bot), plus a global guard so the bot posts a story to at most one community. Caps live in `state-v2.json` with a `community` field on each post. `poster.log` records the route decision on every cluster. `oneplus`, `motorola`, `xiaomi`, `nothing`, and `sony` are listed and disabled.
 
