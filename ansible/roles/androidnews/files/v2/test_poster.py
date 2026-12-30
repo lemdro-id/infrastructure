@@ -128,7 +128,8 @@ class PosterTestCase(unittest.TestCase):
             title = cl.items[0].title[:70]
             lines.append(
                 f"  score={cl.score} outlets={cl.outlets} flags={sorted(cl.flags)} "
-                f"decision={cl.decision!r} skip={cl.skip!r} :: {title}"
+                f"decision={cl.decision!r} skip={cl.skip!r} community={cl.community!r} "
+                f"route={cl.route_decision!r} :: {title}"
             )
         return "\n".join(lines)
 
@@ -4980,3 +4981,154 @@ class AppleOnlyRelevanceTests(PosterTestCase):
             "Samsung announces huge 200MP camera sensor, but Galaxy S27 Ultra might miss out",
         ):
             self.assertTrue(self.item(title).relevant, title)
+
+
+class BrandRouteTests(PosterTestCase):
+    """Sub-!android stories can go to one brand community when routes_enabled."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg["routes_enabled"] = True
+
+    def poll_routes(self, items, posted=None, lemmy=None, route_records=None, now=None):
+        now = now or self.now
+        sim = poster.prepare(items, self.cfg)
+        state = {"version": 2, "posted": posted or [], "first_seen": {}}
+        return poster.decide(
+            items, self.cfg, state, lemmy or [], now, sim,
+            resolve_primary=False, route_records=route_records or {},
+        )
+
+    def brand_posts(self, community: str, n: int) -> list[dict]:
+        when = self.now - timedelta(hours=3)
+        posts = []
+        for i in range(n):
+            url = f"https://example.com/{community}/{i}"
+            posts.append({
+                "title": f"{community} filler {i}",
+                "url": url,
+                "norm_url": url,
+                "cluster_urls": [url],
+                "toks": [community, "filler", str(i)],
+                "strong": [],
+                "weak": [],
+                "evs": [],
+                "primary_links": [],
+                "posted_at": when.isoformat(),
+                "when": when.isoformat(),
+                "by": "AndroidNews(v2)",
+                "source": "v2",
+                "community": community,
+            })
+        return posts
+
+    def test_config_defaults_keep_routes_off(self) -> None:
+        raw = yaml.safe_load(CFG_PATH.read_text())
+        self.assertFalse(raw.get("routes_enabled"))
+        self.assertEqual(raw["route_defaults"]["min_score"], 2.0)
+        self.assertEqual(raw["route_defaults"]["daily_cap"], 3)
+        self.assertEqual(raw["route_defaults"]["rumor_penalty"], -1.0)
+        by_id = {r["id"]: r for r in raw["routes"]}
+        self.assertEqual(by_id["googlepixel"]["daily_cap"], 2)
+        for name in ("oneplus", "motorola", "xiaomi", "nothing", "sony"):
+            self.assertFalse(by_id[name]["enabled"], name)
+
+    def test_iphone_supplier_story_routes_to_apple(self) -> None:
+        items = [
+            self.item(IPHONE_20_PRO_SAMSUNG_DISPLAYS, "9to5"),
+            self.item(IPHONE_20_PRO_SAMSUNG_DISPLAYS, "yahoo"),
+        ]
+        to_post, clusters = self.poll_routes(items)
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].community, "apple")
+        self.assertIn("apple", to_post[0].decision)
+        self.assertFalse(any(i.relevant for i in to_post[0].items))
+
+    def test_samsung_leak_below_android_floor_routes_to_samsung(self) -> None:
+        title = "Galaxy S27 Ultra leak shows a new camera"
+        items = [self.item(title, "9to5"), self.item(title, "yahoo")]
+        to_post, clusters = self.poll_routes(items)
+        self.assertEqual(len(clusters), 1, self.explain(clusters, to_post))
+        self.assertLess(clusters[0].score, 3.0, self.explain(clusters, to_post))
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].community, "samsung")
+
+    def test_pixel_feature_drop_routes_to_googlepixel_not_google(self) -> None:
+        title = "Pixel Feature Drop leak shows new camera tools"
+        items = [self.item(title, "9to5")]
+        to_post, clusters = self.poll_routes(items)
+        self.assertLess(clusters[0].score, 3.0, self.explain(clusters, to_post))
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].community, "googlepixel")
+        self.assertNotEqual(to_post[0].community, "google")
+
+    def test_google_app_update_routes_to_google(self) -> None:
+        title = "Google Messages adds a quieter spam folder"
+        items = [self.item(title, "9to5")]
+        to_post, clusters = self.poll_routes(items)
+        self.assertLess(clusters[0].score, 3.0, self.explain(clusters, to_post))
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertEqual(to_post[0].community, "google")
+
+    def test_story_that_makes_android_posts_only_there(self) -> None:
+        title = "Samsung launches Android 17 support"
+        items = [self.item(title, "9to5")]
+        to_post, clusters = self.poll_routes(items)
+        self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
+        self.assertGreaterEqual(to_post[0].score, 3.0)
+        self.assertEqual(to_post[0].community, "android")
+        self.assertIn("!android only", to_post[0].route_decision)
+
+    def test_per_route_daily_cap(self) -> None:
+        title = "Galaxy S27 Ultra leak shows a new camera"
+        items = [self.item(title, "9to5"), self.item(title, "yahoo")]
+        to_post, clusters = self.poll_routes(items, posted=self.brand_posts("samsung", 3))
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertIn("daily cap", clusters[0].route_decision)
+
+    def test_dedupe_against_human_post_in_target_community(self) -> None:
+        title = "Galaxy S27 Ultra leak shows a new camera"
+        url = "https://example.com/samsung-leak"
+        items = [
+            self.item(title, "9to5", url=url),
+            self.item(title, "yahoo", url=url + "/b"),
+        ]
+        human = self.record(title, post_id=42, url=poster.normalize_url(url))
+        to_post, clusters = self.poll_routes(items, route_records={"samsung": [human]})
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertIn("already in !samsung", clusters[0].route_decision)
+
+    def test_disabled_route_is_ignored(self) -> None:
+        title = "Motorola leak shows a new Razr hinge"
+        items = [self.item(title, "9to5"), self.item(title, "yahoo")]
+        to_post, clusters = self.poll_routes(items)
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertTrue(
+            "no matching route" in (clusters[0].route_decision or "")
+            or "no brand route" in (clusters[0].route_decision or ""),
+            self.explain(clusters, to_post),
+        )
+
+    def test_routes_enabled_false_makes_no_brand_posts(self) -> None:
+        self.cfg["routes_enabled"] = False
+        items = [
+            self.item(IPHONE_20_PRO_SAMSUNG_DISPLAYS, "9to5"),
+            self.item(IPHONE_20_PRO_SAMSUNG_DISPLAYS, "yahoo"),
+        ]
+        to_post, clusters = self.poll_routes(items)
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertTrue(all(c.skip == "not Android-related" for c in clusters),
+                        self.explain(clusters, to_post))
+
+    def test_comparison_stays_out_of_brand_routes(self) -> None:
+        title = "Pixel 11 vs iPhone 20 camera leak"
+        items = [self.item(title, "9to5")]
+        to_post, clusters = self.poll_routes(items)
+        android = [c for c in to_post if (c.community or "android") == "android"]
+        brand = [c for c in to_post if (c.community or "android") != "android"]
+        if clusters[0].score >= 3.0:
+            self.assertEqual(len(android), 1, self.explain(clusters, to_post))
+            self.assertEqual(brand, [])
+        else:
+            self.assertEqual(brand, [], self.explain(clusters, to_post))
+            self.assertIn("ambiguous", clusters[0].route_decision)
