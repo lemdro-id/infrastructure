@@ -1146,7 +1146,8 @@ APPLE_ONLY_ANDROID_SUBJECT = re.compile(
     r"asus|xperia|poco|fairphone|huawei|zte|nubia|redmi|iqoo|"
     r"tecno|infinix|meizu|hmd|razr|nothing\s+phone|cmf|"
     r"gemini|gboard|youtube\s+music|quick\s+share|nearby\s+share|"
-    r"find\s+hub|chromecast|fitbit|rcs"
+    r"find\s+hub|chromecast|fitbit|rcs|"
+    r"googlebook|chrome\s*os|chromebooks?"
     r")\b",
     re.I,
 )
@@ -2940,13 +2941,17 @@ def cluster_route_text(cl: Cluster) -> str:
 
 
 def cluster_is_apple_only(cl: Cluster) -> bool:
-    return bool(cl.items) and all(i.apple_only or is_apple_only_story(i.title) for i in cl.items)
+    """True only when every item is Apple-only. A mixed Android/iOS headline
+    is not enough, even if another item in the cluster is Apple-only."""
+    return bool(cl.items) and all(is_apple_only_story(i.title) for i in cl.items)
 
 
 def route_matches_cluster(cl: Cluster, route: dict) -> bool:
     text = cluster_route_text(cl)
-    if route.get("apple_only") and cluster_is_apple_only(cl):
-        return True
+    # Apple is Apple-only stories only. Matching "iOS" or "macOS" is not
+    # enough: "Claude's Android and iOS apps" must not land in !apple.
+    if route.get("apple_only") or route.get("id") == "apple":
+        return cluster_is_apple_only(cl)
     matchers = _compile_route_patterns(route, "match")
     if not matchers or not any(p.search(text) for p in matchers):
         return False
@@ -3052,6 +3057,10 @@ def apply_brand_routes(
     ua = cfg["user_agent"]
     posted_ids = {id(c) for c in to_post}
     cap_used: dict[str, int] = {}
+    last_comm_post: dict[str, datetime] = {}
+    posted_comm_this_poll: set[str] = set()
+    default_max_age_h = float(sched.get("ordinary_max_age_hours") or 12)
+    default_gap_min = float(sched.get("min_gap_minutes") or 90)
     for route in routes:
         comm = route["community"]
         cap_used[comm] = sum(
@@ -3060,6 +3069,10 @@ def apply_brand_routes(
             and post_community(p, android_name) == comm
             and parse_dt(p["posted_at"]) > now - timedelta(hours=24)
         )
+        times = [parse_dt(p["posted_at"]) for p in retained
+                 if post_community(p, android_name) == comm and parse_dt(p.get("posted_at") or "")]
+        if times:
+            last_comm_post[comm] = max(times)
 
     candidates = sorted(clusters, key=lambda c: -c.score)
     for cl in candidates:
@@ -3083,11 +3096,26 @@ def apply_brand_routes(
         cl.route_score = rscore
         floor = float(route.get("min_score") if route.get("min_score") is not None else 2.0)
         cap = int(route.get("daily_cap") if route.get("daily_cap") is not None else 3)
+        max_age_h = float(route["max_age_hours"]) if route.get("max_age_hours") is not None else default_max_age_h
+        gap_min = float(route["min_gap_minutes"]) if route.get("min_gap_minutes") is not None else default_gap_min
+        fresh = now - cl.last_published
+        if fresh > timedelta(hours=max_age_h):
+            cl.route_decision = (f"!{comm}: stale (newest item {fresh.total_seconds()/3600:.1f}h "
+                                 f"> {max_age_h:g}h)")
+            continue
         if rscore < floor:
             cl.route_decision = f"!{comm}: score {rscore:g} < {floor:g} ({why})"
             continue
         if cap_used.get(comm, 0) >= cap:
             cl.route_decision = f"!{comm}: daily cap {cap}/24h reached"
+            continue
+        if comm in posted_comm_this_poll:
+            cl.route_decision = f"!{comm}: one brand post per community per poll"
+            continue
+        last = last_comm_post.get(comm)
+        if last and now - last < timedelta(minutes=gap_min):
+            waited = int((now - last).total_seconds() // 60)
+            cl.route_decision = f"!{comm}: min gap ({waited}m < {int(gap_min)}m)"
             continue
         pick_representative(cl, cfg, resolve_primary, ua, visible, route_link=True)
         if not cl.post_url:
@@ -3110,6 +3138,8 @@ def apply_brand_routes(
         to_post.append(cl)
         posted_ids.add(id(cl))
         cap_used[comm] = cap_used.get(comm, 0) + 1
+        posted_comm_this_poll.add(comm)
+        last_comm_post[comm] = now
         our_recent.append(record_from_cluster(cl, now))
 
 
