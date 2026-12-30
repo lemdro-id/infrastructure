@@ -7,6 +7,73 @@ username: AndroidNews
 password_env: ANDROIDNEWS_PASSWORD
 community: android
 state_file: state-v2.json      # separate from v1's state.json so rollback is clean
+
+# Brand-community routing. Deploying this config does nothing until flipped:
+# !android scoring, floor, caps, and stories stay the same either way.
+# A story that qualifies for !android posts only there. Everything else may
+# go to the single most specific matching route below.
+routes_enabled: false
+route_defaults:
+  min_score: 2.0
+  daily_cap: 3                 # rolling 24h, per community
+  rumor_penalty: -1.0          # softer than scoring.penalties.rumor (-2.5)
+  rumor_single_source_extra: 0.0
+  enabled: true
+  specificity: 10
+routes:
+  - id: googlepixel
+    community: googlepixel
+    daily_cap: 2               # active human community
+    specificity: 20            # Pixel stories beat the broader google route
+    match:
+      - '\bpixels?\b'
+      - '\bpixel[ -]?(watch|buds|tablet|fold|camera)\b'
+      - '\bpixel drop\b'
+  - id: samsung
+    community: samsung
+    match:
+      - '\b(samsung|galaxy|one ui)\b'
+  - id: apple
+    community: apple
+    apple_only: true           # what is_apple_only_story currently drops
+    match:
+      - '\b(iphones?|ipads?|ipados|macbooks?|imacs?|macos|apple watch(?:es)?|watchos|airpods|vision pro|ios|apple intelligence)\b'
+  - id: google
+    community: google
+    specificity: 5
+    match:
+      - '\bgoogle[ -](assistant|home|nest|health|fit|photos|messages|play|pay|maps|keep|calendar|lens|wallet|phone|contacts|clock|recorder|files|gemini|one|translate|discover)\b'
+      - '\b(gemini|nest|gboard|youtube music)\b'
+      - '\bgoogle\b'
+    exclude:
+      - '\bpixels?\b'
+      - '\bandroid \d+'
+      - '\b(aosp|android (auto|tv|xr)|play store|google play)\b'
+  # Ready, but off until someone turns them on.
+  - id: oneplus
+    community: oneplus
+    enabled: false
+    match: ['\b(oneplus|oxygen ?os)\b']
+  - id: motorola
+    community: motorola
+    enabled: false
+    match: ['\b(motorola|moto|razr)\b']
+  - id: xiaomi
+    community: xiaomi
+    enabled: false
+    match: ['\b(xiaomi|redmi|poco|hyperos|miui)\b']
+  - id: nothing
+    community: nothing
+    enabled: false
+    match:
+      - '\bcmf\b'
+      - '\bnothing[ -](phone|ear|headphones?|os|cmf|essential)\b'
+      - '\b(?-i:Nothing)(?:[''’]s)?\s+(?:announc|launch|unveil|reveal|releas|confirm|tease|debut|is (?:working|launching|bringing|rolling|preparing|planning|set)|just|new|next|latest|CEO|Carl)\w*'
+  - id: sony
+    community: sony
+    enabled: false
+    match: ['\b(sony|xperia)\b']
+
 feed_stale_hours: 72           # feed health: flag a feed whose newest item is older than this
 
 schedule:

@@ -762,6 +762,7 @@ class Item:
     flags: dict[str, str] = field(default_factory=dict)  # penalty category -> matched text
     bonus: dict[str, str] = field(default_factory=dict)
     relevant: bool = True
+    apple_only: bool = False  # Apple-product subject; kept for the apple route
     primary_links: set[str] = field(default_factory=set)
     image: str = ""  # article image URL from the feed, if any
 
@@ -802,6 +803,11 @@ class Cluster:
     # Set when a major outlet's article was linked instead of the official or
     # cited primary page (pick_representative, 2026-12-15): logged under the post.
     link_why: str = ""
+    # Target community. Empty means !android (the default path).
+    community: str = ""
+    # Brand-route decision for poster.log, set when routes_enabled is true.
+    route_decision: str = ""
+    route_score: float | None = None
 
     @property
     def first_published(self) -> datetime:
@@ -1270,7 +1276,10 @@ class Classifier:
         if item.relevant and self.is_oem_pc_story(item.title):
             item.relevant = False
         # 2026-12-30: Apple-only headlines that only name an Android supplier.
-        if item.relevant and is_apple_only_story(item.title):
+        # !android still drops them (relevant stays false). The apple route
+        # reads apple_only and can keep the story when routes_enabled is true.
+        item.apple_only = is_apple_only_story(item.title)
+        if item.relevant and item.apple_only:
             item.relevant = False
         # Outbound links to primary/official pages (layer-1 matching).
         own = urllib.parse.urlparse(item.norm_url).netloc
@@ -1984,14 +1993,17 @@ def no_link_reason(cl: Cluster) -> str:
 
 
 def pick_representative(cl: Cluster, cfg: dict, resolve_primary: bool, ua: str,
-                        pool: list[Item] | None = None) -> None:
+                        pool: list[Item] | None = None, route_link: bool = False) -> None:
     """Choose the link to post: a clean major-outlet article over the official
     or cited page, else the official item, else a cited primary page, else a
     major outlet over a secondary one (a penalty does not flip that), else
-    the cleanest, most central, earliest headline."""
+    the cleanest, most central, earliest headline.
+
+    route_link is for brand routing: Apple-only items stay relevant=false so
+    !android never posts them, but the apple route still needs their URL."""
     sc = cfg["scoring"]
     pen_pts = {k: float(v["points"]) for k, v in sc["penalties"].items()}
-    postable = [i for i in cl.items if i.role == "post" and i.relevant]
+    postable = [i for i in cl.items if i.role == "post" and (i.relevant or route_link)]
     cited = Counter(l for i in cl.items for l in i.primary_links)
     # 2026-12-15 (Mistake Not): a major outlet's article beats the official or
     # cited primary page. blog.google posts have an all-time median score of 3.5
@@ -2290,7 +2302,13 @@ def record_from_cluster(cl: Cluster, now: datetime) -> dict:
         "when": now.isoformat(),
         "by": "AndroidNews(v2)",
         "source": "v2",
+        "community": cl.community or "android",
     }
+
+
+def post_community(record: dict, default: str = "android") -> str:
+    """Community a stored post belongs to. Untagged records are !android."""
+    return str(record.get("community") or default)
 
 
 def counts_for_cap(p: dict) -> bool:
@@ -2708,39 +2726,41 @@ def _launch_stem_hit(titles: list[str], other: str) -> set[str]:
     return set()
 
 
-def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, title_thr: float) -> str | None:
-    """Skip if any !android post (by anyone, last 48h, human or bot) links to
-    one of the cluster's URLs, or its headline matches (normalized-title
-    Jaccard, shared rare stems, shared launch stems, or the clustering
-    similarity at the stricter dedupe threshold). The similarity layer lets
-    a rollout follow-up through (is_rollout_followup); the other checks
-    still block."""
+def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, title_thr: float,
+                  community: str = "android") -> str | None:
+    """Skip if any post in the target community (by anyone, last 48h, human
+    or bot) links to one of the cluster's URLs, or its headline matches
+    (normalized-title Jaccard, shared rare stems, shared launch stems, or
+    the clustering similarity at the stricter dedupe threshold). The
+    similarity layer lets a rollout follow-up through (is_rollout_followup);
+    the other checks still block."""
+    bang = f"!{community}"
     keys = {url_key(u) for u in cl.all_urls} - {""}
     for r in records:
         if url_key(r.get("norm_url") or "") in keys:
-            return f"already in !android (post {r.get('id')}): same link, '{r['title'][:70]}' by {r['by']}"
+            return f"already in {bang} (post {r.get('id')}): same link, '{r['title'][:70]}' by {r['by']}"
     titles = _cluster_titles(cl)
     for r in records:
         for t in titles:
             j = title_jaccard(t, r["title"])
             if j >= title_thr:
-                return f"already in !android (post {r.get('id')}): title match J={j:.2f}, '{r['title'][:70]}' by {r['by']}"
+                return f"already in {bang} (post {r.get('id')}): title match J={j:.2f}, '{r['title'][:70]}' by {r['by']}"
     for r in records:
         shared = _rare_stem_hit(titles, r.get("title") or "")
         if shared:
             shown = ", ".join(sorted(shared))
-            return (f"already in !android (post {r.get('id')}): rare stems {shown}, "
+            return (f"already in {bang} (post {r.get('id')}): rare stems {shown}, "
                     f"'{r['title'][:70]}' by {r['by']}")
     for r in records:
         shared = _launch_stem_hit(titles, r.get("title") or "")
         if shared:
             shown = ", ".join(sorted(shared))
-            return (f"already in !android (post {r.get('id')}): launch stems {shown}, "
+            return (f"already in {bang} (post {r.get('id')}): launch stems {shown}, "
                     f"'{r['title'][:70]}' by {r['by']}")
     hit = _first_similarity_hit(cl, records, sim, thr)
     if hit:
         r, s, why = hit
-        return (f"already in !android (post {r.get('id')}): same story sim {s:.2f} {why}, "
+        return (f"already in {bang} (post {r.get('id')}): same story sim {s:.2f} {why}, "
                 f"'{r['title'][:70]}' by {r['by']}")
     return None
 
@@ -2880,6 +2900,219 @@ def in_quiet_hours(now: datetime, cfg: dict) -> bool:
     return start <= h < end if start < end else (h >= start or h < end)
 
 
+# --------------------------------------------------------------------------
+# Brand-community routing (flagged off by routes_enabled)
+# --------------------------------------------------------------------------
+
+COMPARISON_RE = re.compile(
+    r"\b(?:vs\.?|versus|compared (?:to|with)|comparison)\b",
+    re.I,
+)
+
+
+def routes_enabled(cfg: dict) -> bool:
+    return bool(cfg.get("routes_enabled"))
+
+
+def configured_routes(cfg: dict) -> list[dict]:
+    """Enabled routes with defaults filled in. Disabled routes stay listed
+    in config but are ignored here."""
+    defaults = cfg.get("route_defaults") or {}
+    out: list[dict] = []
+    for raw in cfg.get("routes") or []:
+        if not raw.get("enabled", defaults.get("enabled", True)):
+            continue
+        route = dict(defaults)
+        route.update(raw)
+        route["community"] = str(route.get("community") or route.get("id") or "")
+        route["id"] = str(route.get("id") or route["community"])
+        if route["community"]:
+            out.append(route)
+    return out
+
+
+def _compile_route_patterns(route: dict, key: str) -> list[re.Pattern[str]]:
+    return [re.compile(p, re.I) for p in (route.get(key) or [])]
+
+
+def cluster_route_text(cl: Cluster) -> str:
+    return " ".join(i.title or "" for i in cl.items)
+
+
+def cluster_is_apple_only(cl: Cluster) -> bool:
+    return bool(cl.items) and all(i.apple_only or is_apple_only_story(i.title) for i in cl.items)
+
+
+def route_matches_cluster(cl: Cluster, route: dict) -> bool:
+    text = cluster_route_text(cl)
+    if route.get("apple_only") and cluster_is_apple_only(cl):
+        return True
+    matchers = _compile_route_patterns(route, "match")
+    if not matchers or not any(p.search(text) for p in matchers):
+        return False
+    excludes = _compile_route_patterns(route, "exclude")
+    if any(p.search(text) for p in excludes):
+        return False
+    return True
+
+
+def pick_route(cl: Cluster, routes: list[dict]) -> tuple[dict | None, str]:
+    """Most specific matching route, or (None, why) when none or ambiguous."""
+    if COMPARISON_RE.search(cluster_route_text(cl)):
+        return None, "ambiguous comparison"
+    if cluster_is_apple_only(cl):
+        apple = next((r for r in routes if r.get("apple_only") or r["id"] == "apple"), None)
+        if apple:
+            return apple, "apple-only"
+        return None, "apple-only but apple route disabled"
+    matched = [r for r in routes if route_matches_cluster(cl, r)]
+    if not matched:
+        return None, "no matching route"
+    pixel = [r for r in matched if r["id"] == "googlepixel"]
+    if pixel:
+        matched = [r for r in matched if r["id"] != "google"]
+    best = max(int(r.get("specificity") or 0) for r in matched)
+    top = [r for r in matched if int(r.get("specificity") or 0) == best]
+    if len(top) > 1:
+        names = ", ".join(sorted(r["id"] for r in top))
+        return None, f"ambiguous routes ({names})"
+    return top[0], f"matched {top[0]['id']}"
+
+
+def route_adjusted_score(cl: Cluster, cfg: dict, route: dict) -> float:
+    """Cluster score with the route's softer rumor penalty, if configured."""
+    score = float(cl.score)
+    if "rumor" not in cl.flags:
+        return score
+    sc = cfg["scoring"]
+    default_pen = float(sc["penalties"]["rumor"]["points"])
+    default_extra = float(sc.get("rumor_single_source_extra") or 0) if len(cl.outlets) <= 1 else 0.0
+    route_pen = float(route["rumor_penalty"]) if route.get("rumor_penalty") is not None else default_pen
+    if route.get("rumor_single_source_extra") is not None:
+        route_extra = float(route["rumor_single_source_extra"]) if len(cl.outlets) <= 1 else 0.0
+    else:
+        route_extra = default_extra
+    return round(score - default_pen - default_extra + route_pen + route_extra, 2)
+
+
+def android_eligible(cl: Cluster, cfg: dict, fill_mode: bool) -> bool:
+    """True when !android would consider posting this cluster (floor, relevance,
+    hard exclude). Queued, dwelling, stale, and duplicate !android stories
+    still count: they belong to !android and are never brand-routed."""
+    if not any(i.relevant for i in cl.items):
+        return False
+    hard = [k for k in cl.flags if k in cfg["scoring"].get("hard_exclude", [])]
+    if hard:
+        return False
+    min_score = float(cfg["scoring"]["post_min_score"])
+    fill_min = float(cfg["scoring"].get("fill_min_score") or min_score)
+    if cl.score < min_score and not (fill_mode and cl.score >= fill_min and not cl.flags):
+        return False
+    return True
+
+
+def global_story_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float,
+                     title_thr: float) -> str | None:
+    """Skip a brand post when we already posted this story to any community."""
+    hit = community_hit(cl, records, sim, thr, title_thr, community="*")
+    if hit:
+        return hit.replace("already in !* ", "already posted ")
+    return dedupe_hit(cl, records, sim, thr, "we posted")
+
+
+def apply_brand_routes(
+    clusters: list[Cluster],
+    to_post: list[Cluster],
+    cfg: dict,
+    state: dict,
+    route_records: dict[str, list[dict]],
+    now: datetime,
+    sim: Similarity,
+    visible: list[Item],
+    resolve_primary: bool,
+    fill_mode: bool,
+) -> None:
+    """Post sub-!android clusters to one brand community each. Mutates clusters
+    and to_post. No-op when routes_enabled is false."""
+    android_name = cfg.get("community") or "android"
+    if not routes_enabled(cfg):
+        return
+    routes = configured_routes(cfg)
+    if not routes:
+        for cl in clusters:
+            cl.route_decision = "no enabled routes"
+        return
+    sched = cfg["schedule"]
+    clu = cfg["clustering"]
+    dedupe_window = timedelta(hours=float(sched["dedupe_hours"]))
+    dedupe_thr = float(clu.get("dedupe_threshold") or clu["threshold"])
+    title_thr = float(clu.get("community_title_jaccard") or 0.8)
+    retained = state.get("posted", [])
+    our_recent = [p for p in retained if parse_dt(p["posted_at"]) >= now - dedupe_window]
+    ua = cfg["user_agent"]
+    posted_ids = {id(c) for c in to_post}
+    cap_used: dict[str, int] = {}
+    for route in routes:
+        comm = route["community"]
+        cap_used[comm] = sum(
+            1 for p in retained
+            if counts_for_cap(p)
+            and post_community(p, android_name) == comm
+            and parse_dt(p["posted_at"]) > now - timedelta(hours=24)
+        )
+
+    candidates = sorted(clusters, key=lambda c: -c.score)
+    for cl in candidates:
+        if id(cl) in posted_ids or (cl.decision or "").startswith("POST"):
+            cl.community = cl.community or android_name
+            cl.route_decision = f"!{android_name} only (qualified)"
+            continue
+        if android_eligible(cl, cfg, fill_mode):
+            cl.route_decision = f"!{android_name} only (qualified, not posted this poll)"
+            continue
+        hard = [k for k in cl.flags if k in cfg["scoring"].get("hard_exclude", [])]
+        if hard:
+            cl.route_decision = f"skip route: excluded ({', '.join(hard)})"
+            continue
+        route, why = pick_route(cl, routes)
+        if route is None:
+            cl.route_decision = f"no brand route: {why}"
+            continue
+        comm = route["community"]
+        rscore = route_adjusted_score(cl, cfg, route)
+        cl.route_score = rscore
+        floor = float(route.get("min_score") if route.get("min_score") is not None else 2.0)
+        cap = int(route.get("daily_cap") if route.get("daily_cap") is not None else 3)
+        if rscore < floor:
+            cl.route_decision = f"!{comm}: score {rscore:g} < {floor:g} ({why})"
+            continue
+        if cap_used.get(comm, 0) >= cap:
+            cl.route_decision = f"!{comm}: daily cap {cap}/24h reached"
+            continue
+        pick_representative(cl, cfg, resolve_primary, ua, visible, route_link=True)
+        if not cl.post_url:
+            cl.route_decision = f"!{comm}: {no_link_reason(cl)}"
+            continue
+        comm_recs = route_records.get(comm) or []
+        our_comm = [p for p in our_recent if post_community(p, android_name) == comm]
+        retained_comm = [p for p in retained if post_community(p, android_name) == comm]
+        hit = (community_hit(cl, comm_recs, sim, dedupe_thr, title_thr, community=comm)
+               or dedupe_hit(cl, our_comm, sim, dedupe_thr, "we posted")
+               or stale_source_hit(cl, retained_comm, now, dedupe_window)
+               or global_story_hit(cl, our_recent, sim, dedupe_thr, title_thr))
+        if hit:
+            cl.route_decision = f"!{comm}: {hit}"
+            continue
+        cl.community = comm
+        cl.skip = None
+        cl.decision = f"POST !{comm} (route {route['id']}, score {rscore:g})"
+        cl.route_decision = f"route {route['id']} -> !{comm} (score {rscore:g}, {why})"
+        to_post.append(cl)
+        posted_ids.add(id(cl))
+        cap_used[comm] = cap_used.get(comm, 0) + 1
+        our_recent.append(record_from_cluster(cl, now))
+
+
 def decide(
     items: list[Item],
     cfg: dict,
@@ -2888,6 +3121,7 @@ def decide(
     now: datetime,
     sim: Similarity,
     resolve_primary: bool = True,
+    route_records: dict[str, list[dict]] | None = None,
 ) -> tuple[list[Cluster], list[Cluster]]:
     """Return (to_post, all_clusters_considered). Mutates nothing."""
     sched = cfg["schedule"]
@@ -2899,8 +3133,12 @@ def decide(
         score_cluster(cl, cfg, now)
     # state keeps own posts longer than dedupe_hours (state_retain_hours), but
     # every check except stale_source_hit only sees the dedupe window.
+    # !android cap, gap, and dedupe only see !android posts, so a later brand
+    # post cannot change !android behaviour.
     dedupe_window = timedelta(hours=float(sched["dedupe_hours"]))
-    retained = state.get("posted", [])
+    android_name = cfg.get("community") or "android"
+    all_retained = state.get("posted", [])
+    retained = [p for p in all_retained if post_community(p, android_name) == android_name]
     posted = [p for p in retained if parse_dt(p["posted_at"]) >= now - dedupe_window]
     posted24 = [p for p in posted if counts_for_cap(p) and parse_dt(p["posted_at"]) > now - timedelta(hours=24)]
     last_post = max((parse_dt(p["posted_at"]) for p in posted), default=None)
@@ -3009,6 +3247,7 @@ def decide(
             cl.skip = f"BIG but hard cap {hard_cap}/24h reached"
             continue
         cl.decision = "POST (big)"
+        cl.community = android_name
         to_post.append(cl)
         count += 1
 
@@ -3131,6 +3370,7 @@ def decide(
                 if postable(earlier):
                     notes = slot_notes(earlier) + [f"bypass slot over {cl.cid}"]
                     earlier.decision = f"POST (ordinary, rank {rank(earlier):.2f}, {', '.join(notes)})"
+                    earlier.community = android_name
                     to_post.append(earlier)
                     cl.skip = (f"queued (rank {rk:.2f}): bypass slot went to higher-ranked "
                                f"{earlier.cid} (rank {rank(earlier):.2f})")
@@ -3145,8 +3385,16 @@ def decide(
         notes = slot_notes(cl)
         note = (", " + ", ".join(notes)) if notes else ""
         cl.decision = f"POST (ordinary, rank {rk:.2f}{note})"
+        cl.community = android_name
         to_post.append(cl)
         posted_one = True
+    for cl in to_post:
+        if not cl.community:
+            cl.community = android_name
+    apply_brand_routes(
+        clusters, to_post, cfg, {"posted": all_retained}, route_records or {},
+        now, sim, visible, resolve_primary, fill_mode,
+    )
     return to_post, clusters
 
 
@@ -3170,6 +3418,8 @@ def describe(cl: Cluster) -> str:
             lines.append(f"       link: {cl.link_why}")
     else:
         lines.append(f"    skip: {cl.skip}")
+    if cl.route_decision:
+        lines.append(f"    route: {cl.route_decision}")
     for i in sorted(cl.items, key=lambda x: x.published):
         lines.append(f"    - {fmt(i.published)} [{i.source_id}] {i.title[:110]}")
     return "\n".join(lines)
@@ -3219,6 +3469,8 @@ def describe_drop(cl: Cluster) -> str:
     reason = (cl.skip or "").replace("\n", " ")
     if reason.startswith("score ") and cl.breakdown:
         reason += " [" + "; ".join(cl.breakdown) + "]"
+    if cl.route_decision:
+        reason = f"{reason} | {cl.route_decision}" if reason else cl.route_decision
     return f"  [{cl.cid}] {cl.score:g} {outlets} | {reason[:DROP_REASON_CHARS]} | {title}{more}"
 
 
@@ -3255,8 +3507,13 @@ def print_poll(now: datetime, health: list[dict], clusters: list[Cluster], to_po
     bad = [h for h in health if h["status"] != "ok"]
     print(f"feeds: {len(health)} ({len(health) - len(bad)} ok)" + "".join(f"\n  ! {h['id']}: {h['status']}" for h in bad))
     p24 = [p for p in state.get("posted", []) if parse_dt(p["posted_at"]) > now - timedelta(hours=24)]
-    v2_24 = [p for p in p24 if counts_for_cap(p)]
-    print(f"rolling 24h posts: {len(v2_24)}" + (f" (+{len(p24) - len(v2_24)} v1, not counted toward cap)" if len(p24) > len(v2_24) else ""))
+    android_24 = [p for p in p24 if post_community(p) == "android"]
+    v2_24 = [p for p in android_24 if counts_for_cap(p)]
+    print(f"rolling 24h posts: {len(v2_24)}" + (f" (+{len(android_24) - len(v2_24)} v1, not counted toward cap)" if len(android_24) > len(v2_24) else ""))
+    brand_24 = [p for p in p24 if counts_for_cap(p) and post_community(p) != "android"]
+    if brand_24:
+        by_c = Counter(post_community(p) for p in brand_24)
+        print("rolling 24h brand posts: " + ", ".join(f"!{c} {n}" for c, n in sorted(by_c.items())))
     print(f"clusters: {len(clusters)}  to post: {len(to_post)}")
     for cl in to_post:
         print(describe(cl))
@@ -3337,6 +3594,22 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Cannot read !{community} for dedupe ({exc}); not posting this poll.", file=sys.stderr)
         return 1
 
+    route_records: dict[str, list[dict]] = {}
+    blocked_routes: set[str] = set()
+    if routes_enabled(cfg):
+        for route in configured_routes(cfg):
+            comm = route["community"]
+            if comm == community or comm in route_records or comm in blocked_routes:
+                continue
+            try:
+                route_records[comm] = lemmy_post_records(
+                    lemmy.recent_posts(comm, float(cfg["schedule"]["dedupe_hours"])))
+            except Exception as exc:  # noqa: BLE001
+                # Fail closed for this community only; !android still posts.
+                print(f"Cannot read !{comm} for dedupe ({exc}); skipping that route this poll.",
+                      file=sys.stderr)
+                blocked_routes.add(comm)
+
     # Our own account's posts on !android are added to state even if missing
     # from it (v1 cutover, lost state file): always for dedupe and the gap, and
     # for the rolling cap only if made after v2 went live (schedule.v2_live_at).
@@ -3347,7 +3620,19 @@ def main(argv: list[str] | None = None) -> int:
         if r["by"].lower() == me and r["norm_url"] not in known:
             src = "v2" if parse_dt(r["when"]) >= v2_live else "v1"
             state.setdefault("posted", []).append(dict(r, posted_at=r["when"], cluster_urls=[r["norm_url"]], source=src))
-    to_post, clusters = decide(items, cfg, state, recs, now, sim, resolve_primary=not args.no_resolve_primary)
+    to_post, clusters = decide(items, cfg, state, recs, now, sim,
+                               resolve_primary=not args.no_resolve_primary,
+                               route_records=route_records)
+    if blocked_routes:
+        kept: list[Cluster] = []
+        for cl in to_post:
+            if (cl.community or community) in blocked_routes:
+                cl.decision = ""
+                cl.skip = f"cannot read !{cl.community} for dedupe"
+                cl.route_decision = cl.skip
+                continue
+            kept.append(cl)
+        to_post = kept
     # Live runs log each drop once (drops-seen.json beside the state file);
     # dry runs have no memory and print every drop.
     dl = cfg.get("drop_log") or {}
@@ -3369,17 +3654,21 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     lemmy.user_agent = cfg["user_agent"]
     lemmy.login(cfg.get("username") or "AndroidNews", pw)
-    cid = lemmy.community_id(community)
+    cid_for: dict[str, int] = {}
     errors = 0
     for cl in to_post:
+        target = cl.community or community
         try:
-            lemmy.create_post(cid, cl.post_title, cl.post_url,
+            if target not in cid_for:
+                cid_for[target] = lemmy.community_id(target)
+            lemmy.create_post(cid_for[target], cl.post_title, cl.post_url,
                               custom_thumbnail=cluster_thumbnail(cl) or None)
         except Exception as exc:  # noqa: BLE001
             print(f"Failed to post {cl.post_url}: {exc}", file=sys.stderr)
             errors += 1
             continue
-        print(f"Posted to !{community}: {cl.post_title}  (score {cl.score}{', big' if cl.big else ''})")
+        score_note = cl.route_score if cl.route_score is not None else cl.score
+        print(f"Posted to !{target}: {cl.post_title}  (score {score_note}{', big' if cl.big else ''})")
         state.setdefault("posted", []).append(record_from_cluster(cl, now))
         save_state(state_path, state)
     save_state(state_path, state)
