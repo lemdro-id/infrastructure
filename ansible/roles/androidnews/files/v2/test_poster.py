@@ -5812,3 +5812,52 @@ class QuantumAndroid12DedupeTests(PosterTestCase):
         self.assertIsNot(quantum[0], neg[0])
         self.assertFalse(any(i.title == QUANTUM_NEG_TITLE for i in quantum[0].items))
 
+
+# ---------------------------------------------------------------------------
+# 2026-12-31: time/duration words are not story stems
+# ---------------------------------------------------------------------------
+
+PIXEL_DATA_TILE_BUG = (
+    "Months later, Google still hasn't killed Pixel's vanishing Mobile data tile bug"
+)
+PIXEL_SCROLLING_BUG = (
+    "Pixel 11 users are still struggling with a scrolling bug that Google acknowledged months ago"
+)
+PIXEL_DATA_TILE_BUG_REWRITE = (
+    "Google still hasn't fixed Pixel's vanishing Mobile data tile bug"
+)
+
+
+class TimeWordRareStemTests(PosterTestCase):
+    """Live false dedupe: two different Pixel bug stories shared month+bug.
+    month is 5+ characters, so the two-stem rule treated them as the same
+    story. Time words are not story evidence."""
+
+    def test_time_words_are_not_rare_stems(self) -> None:
+        for word in ("month", "months", "year", "years", "day", "days",
+                     "hour", "hours", "later", "ago", "still", "week"):
+            self.assertEqual(poster.rare_stems(word), set(), word)
+
+    def test_different_pixel_bug_headlines_do_not_match_on_month_and_bug(self) -> None:
+        self.assertEqual(
+            poster.rare_stem_overlap(PIXEL_DATA_TILE_BUG, PIXEL_SCROLLING_BUG),
+            set(),
+        )
+        self.assertEqual(
+            poster.rare_stem_overlap(PIXEL_SCROLLING_BUG, PIXEL_DATA_TILE_BUG),
+            set(),
+        )
+        self.assertNotIn("month", poster.rare_stems(PIXEL_DATA_TILE_BUG))
+        self.assertNotIn("later", poster.rare_stems(PIXEL_DATA_TILE_BUG))
+        self.assertNotIn("ago", poster.rare_stems(PIXEL_SCROLLING_BUG))
+        self.assertIn("bug", poster.rare_stems(PIXEL_DATA_TILE_BUG))
+        self.assertIn("bug", poster.rare_stems(PIXEL_SCROLLING_BUG))
+
+    def test_same_pixel_data_tile_bug_story_still_matches(self) -> None:
+        shared = poster.rare_stem_overlap(
+            PIXEL_DATA_TILE_BUG, PIXEL_DATA_TILE_BUG_REWRITE)
+        self.assertIn("bug", shared)
+        self.assertTrue(shared)
+        self.assertNotIn("month", shared)
+        self.assertNotIn("later", shared)
+

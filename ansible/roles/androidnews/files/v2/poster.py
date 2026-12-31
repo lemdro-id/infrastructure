@@ -306,6 +306,26 @@ _NEWS_BOILERPLATE_SURFACES = (
 )
 NEWS_BOILERPLATE_STEMS = frozenset(stem(w) for w in _NEWS_BOILERPLATE_SURFACES)
 
+# Time and duration words. They survive STOPWORDS (except still/week/today)
+# but do not identify a story. 2026-12-31: "Months later, Google still hasn't
+# killed Pixel's vanishing Mobile data tile bug" matched "Pixel 11 users are
+# still struggling with a scrolling bug that Google acknowledged months ago"
+# on month+bug. month is 5+ characters, so the two-stem rule treated the pair
+# as the same story. These stems are dropped in rare_stems, so they count
+# toward neither the shared-stem total nor the 5+ character rule. still, week,
+# today, weekend, and soon are already stopwords.
+_TIME_HEADLINE_SURFACES = (
+    "month", "months", "monthly",
+    "week", "weeks", "weekly",
+    "year", "years", "yearly",
+    "day", "days", "daily",
+    "hour", "hours", "hourly",
+    "minute", "minutes",
+    "later", "ago", "still",
+    "yesterday", "tomorrow", "overnight", "earlier",
+)
+TIME_STEMS = frozenset(stem(w) for w in _TIME_HEADLINE_SURFACES)
+
 # Release-stage words. With bare numbers and version codes (18, 9.5, qpr3) they
 # say which build a headline is about, not which story: "Android 18 Beta 1
 # lays the groundwork for rival AI assistants" and "Android 18 Beta 1 makes it
@@ -2665,16 +2685,19 @@ def rare_stems(title: str) -> set[str]:
 
     Stopwords are already gone (tokens()). Generic Android-news words,
     company / product-line words, weak leftovers (important, missing,
-    part, support), and weak action words (upgrade, change, use) are
-    removed too, so two Galaxy Ultra headlines do not match on
-    galaxy+ultra alone, and two Pixel 11 headlines do not match
-    on 11+important or 11+support. Hardware nouns (camera, display, screen,
-    price) stay in this set. News boilerplate (leak, reveal, rumor, spec,
-    tip, price) stays too; rare_stem_overlap rejects a match made of only
-    those words and single digits. A distinctive word plus a number
-    (11+hilight) can still match.
+    part, support), weak action words (upgrade, change, use), and
+    time/duration words (month, year, later, ago) are removed too, so
+    two Galaxy Ultra headlines do not match on galaxy+ultra alone, two
+    Pixel 11 headlines do not match on 11+important or 11+support, and
+    two different Pixel bug stories do not match on month+bug. Hardware
+    nouns (camera, display, screen, price) stay in this set. News
+    boilerplate (leak, reveal, rumor, spec, tip, price) stays too;
+    rare_stem_overlap rejects a match made of only those words and
+    single digits. A distinctive word plus a number (11+hilight) can
+    still match.
     """
-    return {t for t in tokens(title) if t not in GENERIC_STEMS and t not in WEAK_STEMS}
+    return {t for t in tokens(title)
+            if t not in GENERIC_STEMS and t not in WEAK_STEMS and t not in TIME_STEMS}
 
 
 LEAD_WINDOW = 3          # rare stems that count as a headline's lead subject
@@ -2688,7 +2711,7 @@ def lead_stems(title: str) -> list[str]:
     "Notebook" in "Gemini Notebook can now ... with Nano Banana 3")."""
     out: list[str] = []
     for t in tokens(title):
-        if t in GENERIC_STEMS or t in WEAK_STEMS:
+        if t in GENERIC_STEMS or t in WEAK_STEMS or t in TIME_STEMS:
             continue
         out.append(t)
         if len(out) == LEAD_WINDOW:
@@ -2929,7 +2952,8 @@ def anchored_entities(title: str, df: dict | None = None, df_cap: int = 0) -> se
     for a, b in zip(toks, toks[1:]):
         if a not in ENTITY_ANCHOR_STEMS or b in ENTITY_ANCHOR_STEMS:
             continue
-        if (b in GENERIC_STEMS or b in WEAK_STEMS or b in HARDWARE_STEMS or b in ENTITY_FILLER_STEMS
+        if (b in GENERIC_STEMS or b in WEAK_STEMS or b in TIME_STEMS or b in HARDWARE_STEMS
+                or b in ENTITY_FILLER_STEMS
                 or is_version_noise(b) or not b.isalpha() or len(b) < 4 or (a, b) in ENTITY_ESTABLISHED):
             continue
         if df is not None and df_cap and df.get(b, 0) > df_cap:
