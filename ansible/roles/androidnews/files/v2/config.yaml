@@ -181,6 +181,7 @@ scoring:
   post_min_score: 3.0          # below this a story never posts (single outlet needs a keyword or official)
   high_priority_min_score: 4.0 # reserved slots, and the floor for rolling-cap bypass
   cap_bypass_min_outlets: 2    # after the rolling cap: this many outlets AND score >= high_priority_min_score, up to cap+big_overflow
+  privacy_overflow_min_score: 5.0  # privacy-flagged stories at this score may overflow the rolling cap even from one outlet
   rumor_can_be_big: false      # v1 rule was "no rumors"; v2 lets a widely-covered rumor post ordinarily only
   rumor_single_source_extra: -2.0
   never_big: [deal, sponsored, listicle, howto]

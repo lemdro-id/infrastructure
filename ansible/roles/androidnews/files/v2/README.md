@@ -50,6 +50,7 @@ v1 posted its 5/day cap right after the 00:00 PT reset, oldest candidates first.
    - No ordinary posts 00:00–06:00 PT. Quiet hours still block that bypass.
    - Rolling cap of **8 per 24 h** (not reset at midnight). The last **2** of those 8 slots are reserved for stories with score ≥ 4 or a privacy flag.
    - After those 8 posts, the same 2-outlet score ≥ 4 stories may bypass the rolling cap, up to the hard cap of **10**. The hard cap and **one ordinary post per poll** still apply. A big story posted on this poll still blocks the ordinary post. Big stories themselves can still post more than once in a poll, up to the hard cap, including during quiet hours.
+   - A privacy-flagged story with score ≥ 5 may use a reserved slot or overflow the rolling cap even from one outlet; a cap bypass still yields to a higher-ranked queued story blocked only by the cap (2026-12-31).
    - Stories go stale 12 h after their newest article (24 h for big stories).
    - **Fill mode is off** (`fill_after_hours: 0`). Quiet days stay quiet.
 7. **Link choice:**
