@@ -355,6 +355,8 @@ synonyms:
   # stole/stolen and intrusion/breach kept token cosine under tok_alone.
   stolen: ['stolen', 'stole', 'steal(?:s|ing)?']
   breach: ['breaches', 'breached', 'breach', 'cyber[- ]?intrusions?', 'cyber[- ]?attacks?']
+  # 2026-12-30: AA "quantum-resistant encryption" vs 9to5 slug "quantum-era".
+  quantum: ['quantum[- ]resistant', 'quantum[- ]era', 'post[- ]quantum', 'quantum']
 
 filters:
   # Non-official items must match one of these (title or URL) to be relevant.
