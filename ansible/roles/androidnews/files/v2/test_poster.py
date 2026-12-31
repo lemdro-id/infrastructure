@@ -5517,3 +5517,298 @@ class MetaPrivacyCapOverflowTests(PosterTestCase):
         self.assertEqual(len(to_post), 1, why)
         self.assertEqual(to_post[0].community, "android", why)
         self.assertEqual(to_post[0].items[0].title, META_MUSE, why)
+
+
+HRV_TITLE = ("Galaxy Watch reading incorrect HRV for some because of a "
+             "confirmed bug, fix coming")
+HRV_URL = ("https://9to5google.com/2026/12/30/"
+           "galaxy-watch-reading-incorrect-hrv-for-some-because-of-a-confirmed-bug-fix-coming/")
+QUANTUM_AA_TITLE = ("Not just Android 18: Google brings quantum-resistant "
+                    "encryption to Android 12+ phones as well")
+QUANTUM_AA_URL = ("https://www.androidauthority.com/"
+                  "android-quantum-resistant-encryption-update-3750818/")
+QUANTUM_9TO5_TITLE = ("Google is updating devices as far back as Android 12 "
+                      "to improve security")
+QUANTUM_9TO5_URL = ("https://9to5google.com/2026/12/30/"
+                    "android-quantum-era-security-updates/")
+QUANTUM_NEG_TITLE = "Google patches a critical Android 12 vulnerability"
+QUANTUM_NEG_URL = "https://www.androidpolice.com/google-patches-android-12-vulnerability/"
+
+
+class BrandAndroidDedupeTests(PosterTestCase):
+    """2026-12-30: !android ignored our own brand-community posts, so the
+    Galaxy Watch HRV link went to !samsung (50714604) and later to !android
+    (50720003). Cap, gap, and topic fatigue still count !android only."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.cfg["routes_enabled"] = True
+
+    def poll_routes(self, items, posted=None, lemmy=None, route_records=None, now=None):
+        now = now or self.now
+        sim = poster.prepare(items, self.cfg)
+        state = {"version": 2, "posted": posted or [], "first_seen": {}}
+        return poster.decide(
+            items, self.cfg, state, lemmy or [], now, sim,
+            resolve_primary=False, route_records=route_records or {},
+        )
+
+    def own_post(self, title: str, url: str, community: str, hours_ago: float = 2.5,
+                 primary: list[str] | None = None) -> dict:
+        when = self.now - timedelta(hours=hours_ago)
+        norm = poster.normalize_url(url)
+        strong, weak = poster.entities(title)
+        return {
+            "title": title,
+            "url": url,
+            "norm_url": norm,
+            "cluster_urls": [norm],
+            "toks": poster.tokens(title),
+            "strong": sorted(strong),
+            "weak": sorted(weak),
+            "evs": sorted(poster.events(title)),
+            "primary_links": list(primary or []),
+            "posted_at": when.isoformat(),
+            "when": when.isoformat(),
+            "by": "AndroidNews(v2)",
+            "source": "v2",
+            "community": community,
+        }
+
+    def hrv_items(self, outlets: tuple[str, ...], hours: float = 4) -> list[poster.Item]:
+        when = self.now - timedelta(hours=hours)
+        return [self.item(HRV_TITLE, outlet, published=when, url=HRV_URL if i == 0
+                          else f"{HRV_URL}?o={outlet}")
+                for i, outlet in enumerate(outlets)]
+
+    def test_brand_post_blocks_later_ordinary_android_repost(self) -> None:
+        # Live path: first poll routes the single-outlet HRV story to !samsung.
+        first, clusters = self.poll_routes(self.hrv_items(("9to5",)))
+        self.assertEqual(len(first), 1, self.explain(clusters, first))
+        self.assertEqual(first[0].community, "samsung")
+        posted = [self.own_post(HRV_TITLE, HRV_URL, "samsung")]
+        # Later two outlets clear the !android floor, but the story is not BIG.
+        later = self.hrv_items(("9to5", "yahoo"))
+        to_post, clusters = self.poll_routes(later, posted=posted)
+        why = self.explain(clusters, to_post)
+        android = [c for c in to_post if (c.community or "android") == "android"]
+        self.assertEqual(android, [], why)
+        self.assertTrue(any("duplicate url" in (c.skip or "") for c in clusters), why)
+
+    def test_big_story_may_still_go_to_android_after_a_brand_post(self) -> None:
+        posted = [self.own_post(HRV_TITLE, HRV_URL, "samsung")]
+        items = self.hrv_items(("9to5", "yahoo", "androidheadlines"))
+        to_post, clusters = self.poll_routes(items, posted=posted)
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertTrue(to_post[0].big, why)
+        self.assertEqual(to_post[0].community, "android", why)
+        self.assertIn("already posted to !samsung", to_post[0].decision, why)
+        self.assertIn("allowed on !android because big", to_post[0].decision, why)
+        self.assertIn("already posted to !samsung", poster.describe(to_post[0]))
+
+    def test_brand_posts_do_not_count_toward_android_cap_gap_or_fatigue(self) -> None:
+        brand = self.own_post(HRV_TITLE, HRV_URL, "samsung", hours_ago=0.5)
+        # Cap: 5 !android posts + 1 brand post. Slot 6 is still general; counting
+        # the brand post would reach the reserved high-priority slots.
+        posted = self.v2_posts(5) + [brand]
+        low = self.item("Motorola launches a new handset", "motorola",
+                        published=self.now - timedelta(hours=3))
+        to_post, clusters = self.poll_routes([low], posted=posted)
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertEqual(to_post[0].community, "android", why)
+        self.assertNotIn("rolling cap", clusters[0].skip or "", why)
+
+        # Gap: a brand post 30 min ago must not hold the !android ordinary gap.
+        android_old = self.v2_posts(1, hours_ago=3)
+        gap_items = [self.item("Samsung launches Android 17 support", "9to5",
+                               published=self.now - timedelta(hours=4))]
+        to_post, clusters = self.poll_routes(gap_items, posted=android_old + [brand])
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertNotIn("min gap", clusters[0].skip or "", why)
+
+        # Topic fatigue: a Galaxy brand post must not dock a later !android
+        # Galaxy story. Fatigue only reads !android posts.
+        galaxy = [self.item("Samsung launches Android 17 support", "9to5",
+                            published=self.now - timedelta(hours=4))]
+        to_post, clusters = self.poll_routes(galaxy, posted=[brand])
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertFalse(any("topic_fatigue" in b for b in clusters[0].breakdown), why)
+
+    def test_stale_brand_source_blocks_ordinary_android_link(self) -> None:
+        official = "https://developer.android.com/blog/posts/the-first-beta-of-android-18"
+        rec = self.own_post("Google rolling out Android 18 Beta 1 for Pixel",
+                            "https://9to5google.com/2026/12/04/android-18-beta-1-pixel/",
+                            "google", hours_ago=65, primary=[official])
+        src = {"id": "android-developers", "name": "Android Developers Blog",
+               "outlet": "google", "official": True, "role": "post", "priority": 3}
+        official_item = poster.make_item(
+            src, "The first beta of Android 18", official,
+            self.now - timedelta(hours=70),
+        )
+        self.clf.classify(official_item)
+
+        def citing(title: str, outlet: str, hours_ago: float) -> poster.Item:
+            self._n += 1
+            cite_src = {"id": f"{outlet}-{self._n}", "name": outlet, "outlet": outlet,
+                        "official": False, "role": "corroborate", "priority": 1}
+            body = f'<p>Details in <a href="{official}">the developer blog</a>.</p>'
+            it = poster.make_item(cite_src, title, f"https://example.com/{outlet}/{self._n}",
+                                  self.now - timedelta(hours=hours_ago), body)
+            self.clf.classify(it)
+            return it
+
+        items = [
+            citing("Android 18 Release Date and Beta Timeline for Pixel Phones",
+                   "androidheadlines", 2.6),
+            citing("Android 18 beta lands early: who gets it and what it brings",
+                   "future", 1.3),
+            official_item,
+        ]
+        to_post, clusters = self.poll_routes(items, posted=[rec])
+        why = self.explain(clusters, to_post)
+        self.assertEqual([c for c in to_post if (c.community or "android") == "android"],
+                         [], why)
+        self.assertTrue(any((c.skip or "").startswith("duplicate source") for c in clusters),
+                        why)
+
+    def test_reverse_global_guard_blocks_brand_route_after_android_post(self) -> None:
+        posted = [self.own_post(HRV_TITLE, HRV_URL, "android")]
+        # Score stays under the !android floor, so the cluster is a brand-route
+        # candidate. The global guard must still see the !android post.
+        to_post, clusters = self.poll_routes(self.hrv_items(("9to5",)), posted=posted)
+        why = self.explain(clusters, to_post)
+        self.assertEqual(to_post, [], why)
+        self.assertTrue(
+            any("duplicate" in ((c.skip or "") + (c.route_decision or ""))
+                or "already posted" in (c.route_decision or "")
+                for c in clusters),
+            why,
+        )
+
+
+class BrandAttachedLinkDedupeTests(PlatformAndAttachCase):
+    """attached_link_hit must see a brand-community post of the attached URL."""
+
+    AA_TITLE = PrimaryOriginalAttachTests.AA_TITLE
+    AA_URL = PrimaryOriginalAttachTests.AA_URL
+    PA_TITLE = PrimaryOriginalAttachTests.PA_TITLE
+    PA_URL = PrimaryOriginalAttachTests.PA_URL
+    AH_TITLE = PrimaryOriginalAttachTests.AH_TITLE
+    AH_URL = PrimaryOriginalAttachTests.AH_URL
+
+    def test_attached_primary_url_already_on_a_brand_community_is_skipped(self) -> None:
+        when = self.now - timedelta(hours=2)
+        rec = {
+            "title": self.AA_TITLE,
+            "url": self.AA_URL,
+            "norm_url": poster.normalize_url(self.AA_URL),
+            "cluster_urls": [poster.normalize_url(self.AA_URL)],
+            "toks": poster.tokens(self.AA_TITLE),
+            "strong": [], "weak": [], "evs": [],
+            "primary_links": [],
+            "posted_at": when.isoformat(),
+            "when": when.isoformat(),
+            "by": "AndroidNews(v2)",
+            "source": "v2",
+            "community": "google",
+        }
+        items = [
+            self.prim("androidauthority-news", self.AA_TITLE, self.AA_URL, hours_ago=11),
+            self.prim("phonearena", self.PA_TITLE, self.PA_URL, hours_ago=6),
+            self.prim("androidheadlines", self.AH_TITLE, self.AH_URL, hours_ago=4),
+        ] + self.fillers()
+        to_post, clusters = self.poll(items, posted=[rec])
+        cl = next(c for c in clusters if any(i.source_id == "phonearena" for i in c.items))
+        why = self.explain(clusters, to_post)
+        self.assertNotIn(cl, to_post, why)
+        self.assertIn("duplicate url", cl.skip or "", why)
+
+
+class QuantumAndroid12DedupeTests(PosterTestCase):
+    """2026-12-30: AA quantum-resistant / Android 12+ and 9to5 quantum-era
+    slug were posted separately (50703237, 50712072)."""
+
+    def quantum_items(self) -> list[poster.Item]:
+        return [
+            self.item(QUANTUM_AA_TITLE, "authority-media",
+                      published=self.now - timedelta(hours=4), url=QUANTUM_AA_URL),
+            self.item(QUANTUM_9TO5_TITLE, "9to5",
+                      published=self.now - timedelta(hours=1), url=QUANTUM_9TO5_URL),
+        ]
+
+    def test_live_pair_misses_title_only_stems_without_the_slug_rule(self) -> None:
+        self.assertEqual(poster.rare_stem_overlap(QUANTUM_AA_TITLE, QUANTUM_9TO5_TITLE),
+                         set())
+        self.assertLess(poster.title_jaccard(QUANTUM_AA_TITLE, QUANTUM_9TO5_TITLE), 0.5)
+        self.assertTrue(poster.mentions_android_12(QUANTUM_AA_TITLE))
+        self.assertTrue(poster.mentions_android_12(QUANTUM_9TO5_TITLE))
+        self.assertTrue(poster.mentions_quantum_topic(QUANTUM_AA_TITLE, QUANTUM_AA_URL))
+        self.assertFalse(poster.mentions_quantum_topic(QUANTUM_9TO5_TITLE, ""))
+        self.assertTrue(poster.mentions_quantum_topic(QUANTUM_9TO5_TITLE, QUANTUM_9TO5_URL))
+        self.assertTrue(poster.quantum_android12_same_story(
+            QUANTUM_AA_TITLE, QUANTUM_AA_URL, QUANTUM_9TO5_TITLE, QUANTUM_9TO5_URL))
+        self.assertIn("android12", poster.strong_entities(QUANTUM_AA_TITLE))
+        self.assertIn("12", poster.tokens(QUANTUM_AA_TITLE))
+        self.assertNotIn("12+", poster.tokens(QUANTUM_AA_TITLE))
+
+    def test_live_pair_clusters_and_dedupes(self) -> None:
+        items = self.quantum_items()
+        sim = poster.prepare(items, self.cfg)
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        self.assertEqual(len(clusters), 1, [([it.title for it in cl.items]) for cl in clusters])
+
+        rec = self.record(QUANTUM_AA_TITLE, by="AndroidNews", post_id=50703237,
+                          url=QUANTUM_AA_URL)
+        rec["url"] = QUANTUM_AA_URL
+        rec["norm_url"] = poster.normalize_url(QUANTUM_AA_URL)
+        rec["cluster_urls"] = [rec["norm_url"]]
+        later = poster.Cluster(items=[items[1]])
+        hit = poster.dedupe_hit(later, [rec], sim, 0.5, "we posted")
+        self.assertIsNotNone(hit)
+        self.assertIn("quantum android-12", hit)
+        community = poster.community_hit(later, [rec], sim, 0.5, 0.8)
+        self.assertIsNotNone(community)
+        self.assertIn("quantum android-12", community)
+
+        posted = [{
+            **rec,
+            "posted_at": (self.now - timedelta(hours=4)).isoformat(),
+            "when": (self.now - timedelta(hours=4)).isoformat(),
+            "source": "v2",
+            "community": "android",
+        }]
+        to_post, clusters = self.poll([items[1]], posted=posted)
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertIn("quantum android-12", clusters[0].skip or "")
+
+    def test_unrelated_android_12_security_headline_does_not_match(self) -> None:
+        self.assertFalse(poster.quantum_android12_same_story(
+            QUANTUM_AA_TITLE, QUANTUM_AA_URL, QUANTUM_NEG_TITLE, QUANTUM_NEG_URL))
+        self.assertFalse(poster.quantum_android12_same_story(
+            QUANTUM_9TO5_TITLE, QUANTUM_9TO5_URL, QUANTUM_NEG_TITLE, QUANTUM_NEG_URL))
+        rec = self.record(QUANTUM_AA_TITLE, by="AndroidNews", post_id=50703237,
+                          url=QUANTUM_AA_URL)
+        rec["url"] = QUANTUM_AA_URL
+        incoming = poster.Cluster(items=[
+            self.item(QUANTUM_NEG_TITLE, "androidpolice",
+                      published=self.now - timedelta(hours=3), url=QUANTUM_NEG_URL),
+        ])
+        sim = poster.prepare(incoming.items, self.cfg)
+        self.assertIsNone(poster.dedupe_hit(incoming, [rec], sim, 0.5, "we posted"))
+        items = self.quantum_items() + [
+            self.item(QUANTUM_NEG_TITLE, "androidpolice",
+                      published=self.now - timedelta(hours=2), url=QUANTUM_NEG_URL),
+        ]
+        sim = poster.prepare(items, self.cfg)
+        clusters = poster.cluster_items(items, sim, self.cfg["clustering"])
+        quantum = [c for c in clusters if any("quantum" in (i.url or "") for i in c.items)]
+        neg = [c for c in clusters if any(i.title == QUANTUM_NEG_TITLE for i in c.items)]
+        self.assertEqual(len(quantum), 1)
+        self.assertEqual(len(neg), 1)
+        self.assertIsNot(quantum[0], neg[0])
+        self.assertFalse(any(i.title == QUANTUM_NEG_TITLE for i in quantum[0].items))
+

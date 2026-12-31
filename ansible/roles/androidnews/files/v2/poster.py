@@ -161,6 +161,9 @@ STOPWORDS = set(
 )
 
 TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9.+]*[a-z0-9+]|[a-z0-9]")  # hyphens split compounds
+# "Android 12+" and "as far back as Android 12" name the same OS floor.
+ANDROID_12_RE = re.compile(r"\bandroid\s*12\+?(?!\d)", re.I)
+QUANTUM_RE = re.compile(r"quantum", re.I)
 
 
 SYNONYMS: list[tuple[re.Pattern[str], str]] = []
@@ -185,6 +188,9 @@ def tokens(text: str) -> list[str]:
         tok = tok.strip(".-")
         if not tok or tok in STOPWORDS:
             continue
+        # 12+ / 13+ are the same version token as 12 / 13 for matching.
+        if tok.endswith("+") and tok[:-1].replace(".", "", 1).isdigit():
+            tok = tok[:-1]
         out.append(stem(tok))
     return [t for t in out if t not in STOPWORDS]
 
@@ -435,7 +441,7 @@ MODEL_WORDS = {
     "fold8", "flip8", "tablet", "earbuds", "drop", "elite", "gen", "series",
 }
 MODEL_CODE_RE = re.compile(r"\b([a-z]{1,8}\d{1,4}[a-z]{0,3})\b")
-VERSION_RE = re.compile(r"^\d+(\.\d+)?[a-z]?$|^qpr\d$|^dp\d$|^(19|20)\d\d$")
+VERSION_RE = re.compile(r"^\d+(\.\d+)?[a-z]?\+?$|^qpr\d$|^dp\d$|^(19|20)\d\d$")
 
 
 def _ent_key(words: list[str]) -> str:
@@ -447,7 +453,13 @@ def strong_entities(title: str) -> set[str]:
     text = html.unescape(title or "").replace("\u2019", "'").replace("\u2018", "'")
     text = re.sub(r"'s\b", "", text)
     words = re.findall(r"[A-Za-z0-9][A-Za-z0-9.+]*", text)
-    low = [w.lower().rstrip(".") for w in words]
+    low = []
+    for w in words:
+        w = w.lower().rstrip(".")
+        # "Android 12+" is the same version entity as "Android 12".
+        if w.endswith("+") and w[:-1].replace(".", "", 1).isdigit():
+            w = w[:-1]
+        low.append(w)
     out: set[str] = set()
     i = 0
     while i < len(low):
@@ -811,6 +823,9 @@ class Cluster:
     # Brand-route decision for poster.log, set when routes_enabled is true.
     route_decision: str = ""
     route_score: float | None = None
+    # Set when a BIG cluster is allowed onto !android after we already posted
+    # the same story to a brand community (more important audience).
+    brand_repost_why: str = ""
 
     @property
     def first_published(self) -> datetime:
@@ -1529,6 +1544,11 @@ def cluster_items(items: list[Item], sim: Similarity, cfg: dict) -> list[Cluster
                 # headline similarity would otherwise clear the threshold.
                 if title_component_conflict(it.title, m.title):
                     continue
+                # Same Google PQC-for-Android-12 story: titles and slugs can
+                # share almost no headline words (2026-12-30 AA vs 9to5).
+                if (s < thr and gap <= window
+                        and quantum_android12_same_story(it.title, it.url, m.title, m.url)):
+                    s, why = thr, "quantum android-12 story"
                 if s > best_s:
                     best, best_s, best_why = cl, s, why
         if best is not None and best_s >= thr:
@@ -2548,6 +2568,10 @@ def dedupe_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float, la
         rurls = set(r.get("cluster_urls") or []) | {r.get("norm_url")}
         if urls & rurls:
             return f"duplicate url ({label}: '{r['title'][:70]}' by {r['by']} {fmt(parse_dt(r['when']))})"
+    for r in records:
+        if _quantum_story_hit(cl, r):
+            return (f"same story ({label}: '{r['title'][:70]}' by {r['by']}, "
+                    f"quantum android-12)")
     titles = _cluster_titles(cl)
     for r in records:
         shared = _rare_stem_hit(titles, r.get("title") or "")
@@ -2584,6 +2608,56 @@ def norm_title(title: str) -> set[str]:
 def title_jaccard(a: str, b: str) -> float:
     sa, sb = norm_title(a), norm_title(b)
     return len(sa & sb) / len(sa | sb) if sa and sb else 0.0
+
+
+def mentions_android_12(title: str) -> bool:
+    """True when the headline names Android 12 or Android 12+."""
+    return bool(ANDROID_12_RE.search(html.unescape(title or "")))
+
+
+def mentions_quantum_topic(title: str, url: str = "") -> bool:
+    """Quantum / PQC wording in the headline or the URL slug.
+
+    9to5Google's 2026-12-30 headline never said quantum; the slug
+    `android-quantum-era-security-updates` did."""
+    if QUANTUM_RE.search(title or ""):
+        return True
+    path = urllib.parse.urlparse(url or "").path
+    return bool(QUANTUM_RE.search(path))
+
+
+def quantum_android12_same_story(title_a: str, url_a: str, title_b: str, url_b: str) -> bool:
+    """Same Android 12 post-quantum story when headlines and slugs diverge.
+
+    Both sides must name Android 12 (or 12+) and the quantum topic in the
+    title or URL. An unrelated Android 12 security headline has no quantum
+    token, so it does not match. Brand/component conflicts still block.
+    """
+    if not (title_a and title_b):
+        return False
+    if title_brand_conflict(title_a, title_b) or title_component_conflict(title_a, title_b):
+        return False
+    return (
+        mentions_android_12(title_a) and mentions_android_12(title_b)
+        and mentions_quantum_topic(title_a, url_a)
+        and mentions_quantum_topic(title_b, url_b)
+    )
+
+
+def _record_url(record: dict) -> str:
+    return str(record.get("url") or record.get("norm_url") or "")
+
+
+def _quantum_story_hit(cl: Cluster, record: dict) -> bool:
+    other_title = record.get("title") or ""
+    other_url = _record_url(record)
+    for it in cl.items:
+        if quantum_android12_same_story(it.title, it.url, other_title, other_url):
+            return True
+    if cl.post_title and quantum_android12_same_story(
+            cl.post_title, cl.post_url, other_title, other_url):
+        return True
+    return False
 
 
 def rare_stems(title: str) -> set[str]:
@@ -2796,6 +2870,10 @@ def community_hit(cl: Cluster, records: list[dict], sim: Similarity, thr: float,
             j = title_jaccard(t, r["title"])
             if j >= title_thr:
                 return f"already in {bang} (post {r.get('id')}): title match J={j:.2f}, '{r['title'][:70]}' by {r['by']}"
+    for r in records:
+        if _quantum_story_hit(cl, r):
+            return (f"already in {bang} (post {r.get('id')}): quantum android-12, "
+                    f"'{r['title'][:70]}' by {r['by']}")
     for r in records:
         shared = _rare_stem_hit(titles, r.get("title") or "")
         if shared:
@@ -3227,8 +3305,10 @@ def decide(
         score_cluster(cl, cfg, now)
     # state keeps own posts longer than dedupe_hours (state_retain_hours), but
     # every check except stale_source_hit only sees the dedupe window.
-    # !android cap, gap, and dedupe only see !android posts, so a later brand
-    # post cannot change !android behaviour.
+    # !android cap, gap, and topic fatigue only see !android posts, so a brand
+    # post cannot change !android scheduling. URL/story dedupe also checks our
+    # own posts in any community: a story already on a brand community does
+    # not later go to !android unless it is BIG (then it is allowed and logged).
     dedupe_window = timedelta(hours=float(sched["dedupe_hours"]))
     android_name = cfg.get("community") or "android"
     all_retained = state.get("posted", [])
@@ -3236,6 +3316,9 @@ def decide(
     posted = [p for p in retained if parse_dt(p["posted_at"]) >= now - dedupe_window]
     posted24 = [p for p in posted if counts_for_cap(p) and parse_dt(p["posted_at"]) > now - timedelta(hours=24)]
     last_post = max((parse_dt(p["posted_at"]) for p in posted), default=None)
+    own_recent = [p for p in all_retained if parse_dt(p.get("posted_at") or "") >= now - dedupe_window]
+    own_brand_recent = [p for p in own_recent if post_community(p, android_name) != android_name]
+    own_brand_retained = [p for p in all_retained if post_community(p, android_name) != android_name]
     cap = int(sched["rolling_cap_24h"])
     hard_cap = cap + int(sched["big_overflow"])
     min_gap = timedelta(minutes=float(sched["min_gap_minutes"]))
@@ -3288,6 +3371,17 @@ def decide(
         if hit:
             cl.skip = hit
             continue
+        brand_hit = dedupe_hit(cl, own_brand_recent, sim, dedupe_thr, "we posted")
+        if brand_hit:
+            if cl.big:
+                comm = next((post_community(p, android_name) for p in own_brand_recent
+                             if dedupe_hit(cl, [p], sim, dedupe_thr, "we posted")), "")
+                cl.brand_repost_why = (
+                    f"already posted to !{comm or 'brand'}; allowed on !{android_name} because big"
+                )
+            else:
+                cl.skip = brand_hit
+                continue
         hard = [k for k in cl.flags if k in cfg["scoring"].get("hard_exclude", [])]
         if hard:
             cl.skip = f"excluded ({', '.join(hard)})"
@@ -3315,17 +3409,35 @@ def decide(
     to_post: list[Cluster] = []
     count = len(posted24)
     ua = cfg["user_agent"]
-    def attached_link_hit(c: Cluster) -> str | None:
+    def attached_link_hit(c: Cluster, records: list[dict] | None = None) -> str | None:
         """An attached primary original was not part of the cluster when the
         duplicate checks ran, so check its URL against our own recent posts."""
         if not c.attach_why:
             return None
         key = normalize_url(c.post_url)
-        for r in posted:
+        for r in (posted if records is None else records):
             if key in ({normalize_url(u) for u in (r.get("cluster_urls") or [])} | {normalize_url(r.get("norm_url") or "")}):
                 return (f"duplicate url (we posted: '{(r.get('title') or '')[:70]}' by {r.get('by')} "
                         f"{fmt(parse_dt(r['when']))})")
         return None
+
+    def brand_attached_or_stale(c: Cluster) -> str | None:
+        """Brand-community URL hits for attached links and stale sources.
+        BIG stories may still go to !android; ordinary ones may not."""
+        hit = (attached_link_hit(c, own_brand_recent)
+               or stale_source_hit(c, own_brand_retained, now, dedupe_window))
+        if not hit:
+            return None
+        if c.big:
+            if not c.brand_repost_why:
+                comm = next((post_community(p, android_name) for p in own_brand_retained
+                             if (c.attach_why and attached_link_hit(c, [p]))
+                             or stale_source_hit(c, [p], now, dedupe_window)), "")
+                c.brand_repost_why = (
+                    f"already posted to !{comm or 'brand'}; allowed on !{android_name} because big"
+                )
+            return None
+        return hit
 
     for cl in sorted(big_c, key=lambda c: -c.score):
         pick_representative(cl, cfg, resolve_primary, ua, visible)
@@ -3333,7 +3445,7 @@ def decide(
             cl.skip = no_link_reason(cl)
             continue
         hit = attached_link_hit(cl) or stale_source_hit(cl, retained, now, dedupe_window) or \
-            comm_hit(cl)
+            comm_hit(cl) or brand_attached_or_stale(cl)
         if hit:
             cl.skip = hit
             continue
@@ -3341,6 +3453,8 @@ def decide(
             cl.skip = f"BIG but hard cap {hard_cap}/24h reached"
             continue
         cl.decision = "POST (big)"
+        if cl.brand_repost_why:
+            cl.decision += f"; {cl.brand_repost_why}"
         cl.community = android_name
         to_post.append(cl)
         count += 1
@@ -3427,7 +3541,7 @@ def decide(
             c.skip = no_link_reason(c)
             return False
         hit = attached_link_hit(c) or stale_source_hit(c, retained, now, dedupe_window) or \
-            comm_hit(c)
+            comm_hit(c) or brand_attached_or_stale(c)
         if hit:
             c.skip = hit
             return False
@@ -3533,6 +3647,8 @@ def describe(cl: Cluster) -> str:
             lines.append(f"       link: {cl.attach_why}")
         if cl.link_why:
             lines.append(f"       link: {cl.link_why}")
+        if cl.brand_repost_why:
+            lines.append(f"       {cl.brand_repost_why}")
     else:
         lines.append(f"    skip: {cl.skip}")
     if cl.route_decision:
