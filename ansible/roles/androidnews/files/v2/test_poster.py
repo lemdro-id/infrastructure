@@ -743,6 +743,7 @@ class ScheduleTests(PosterTestCase):
         self.assertEqual(self.reserved, 2)
         self.assertEqual(scoring["high_priority_min_score"], 4.0)
         self.assertEqual(scoring["cap_bypass_min_outlets"], 2)
+        self.assertEqual(scoring["privacy_overflow_min_score"], 5.0)
 
     def low_score(self, hours: float = 3) -> poster.Item:
         return self.item("Motorola launches a new handset", "motorola",
@@ -2227,6 +2228,8 @@ class BypassQueueTests(PosterTestCase):
         return self.item(GRAPHENE, "authority-media", published=self.now - timedelta(hours=hours))
 
     def test_cap_bypass_slot_goes_to_the_higher_ranked_queued_story(self) -> None:
+        # GrapheneOS is privacy score 6, so once the cap is full it overflows
+        # on its own; the lower-ranked pair waits behind one-per-poll.
         graphene = self.graphene()
         s26 = self.two_outlet(S26_DEFENCE[0], ("androidheadlines", "valnet"), hours=6)
         s26[1].title = S26_DEFENCE[1]
@@ -2237,10 +2240,9 @@ class BypassQueueTests(PosterTestCase):
         self.assertEqual(to_post[0].items[0].title, GRAPHENE, why)
         self.assertIn("privacy", to_post[0].flags)
         self.assertIn("cap bypass", to_post[0].decision)
-        self.assertIn("bypass slot over", to_post[0].decision)
         held = [c for c in clusters if c.items[0].title == S26_DEFENCE[0]]
         self.assertEqual(len(held), 1, why)
-        self.assertIn("bypass slot went to higher-ranked", held[0].skip)
+        self.assertIn("one ordinary post per poll", held[0].skip)
 
     def test_gap_bypass_slot_goes_to_the_higher_ranked_queued_story(self) -> None:
         # Second poll of the morning: S26 Defence is posted, GrapheneOS queued,
@@ -5371,3 +5373,147 @@ class AppleSourceAndSamMobileTests(PosterTestCase):
         to_post, clusters = self.poll_routes(items)
         self.assertEqual(len(to_post), 1, self.explain(clusters, to_post))
         self.assertEqual(to_post[0].community, "apple")
+
+
+META_MUSE = ("Meta's Muse AI read private Signal messages without permission, "
+             "lawsuit claims")
+HRV_PAIR = ("Galaxy Watch HRV readings drop after the One UI 9 Watch update",
+            "Galaxy Watch HRV readings drop after the One UI 9 Watch update")
+RAZR_PAIR = ("Motorola Razr Flex 27 case shows a redesigned hinge",
+             "Motorola Razr Flex 27 case shows a redesigned hinge")
+GMAIL_PAIR = ("Gmail settings on Android add a new inbox control",
+              "Gmail settings on Android add a new inbox control")
+
+
+class MetaPrivacyCapOverflowTests(PosterTestCase):
+    """2026-12-31: Meta Muse / Signal (androidheadlines, privacy, score 6.0)
+    queued behind the 8/24h rolling cap and went stale. Lower-ranked two-outlet
+    stories posted via cap bypass. Reserved slots already accept a privacy
+    flag; overflow did not, so a single-outlet privacy story scoring 5+ could
+    not post once the cap was full. A cap bypass still yields to that story."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        sched = self.cfg["schedule"]
+        self.cap = int(sched["rolling_cap_24h"])
+        self.hard = self.cap + int(sched["big_overflow"])
+        self.assertEqual((self.cap, self.hard), (8, 10))
+        self.assertEqual(self.cfg["scoring"]["privacy_overflow_min_score"], 5.0)
+
+    two_outlet = ScheduleTests.two_outlet
+
+    def meta(self, hours: float = 4.5) -> poster.Item:
+        return self.item(META_MUSE, "authority-media",
+                         published=self.now - timedelta(hours=hours))
+
+    def pair(self, titles: tuple[str, str], hours: float) -> list[poster.Item]:
+        items = self.two_outlet(titles[0], ("authority-media", "androidheadlines"),
+                                hours=hours)
+        items[1].title = titles[1]
+        return items
+
+    def cluster_titled(self, clusters, title: str) -> poster.Cluster:
+        hits = [c for c in clusters if any(i.title == title for i in c.items)]
+        self.assertEqual(len(hits), 1, title)
+        return hits[0]
+
+    def test_meta_scores_six_with_privacy_and_lawsuit(self) -> None:
+        cl = self.cluster([self.meta()])
+        self.assertIn("privacy", cl.flags)
+        self.assertAlmostEqual(cl.score, 6.0, places=2)
+        self.assertEqual(cl.outlets, ["authority-media"])
+
+    def test_privacy_score_five_can_take_a_reserved_slot(self) -> None:
+        privacy = self.item("Android privacy feature limits ad tracking", "9to5",
+                            published=self.now - timedelta(hours=4))
+        cl = self.cluster([privacy])
+        self.assertIn("privacy", cl.flags)
+        self.assertAlmostEqual(cl.score, 5.0, places=2)
+        to_post, clusters = self.poll([privacy], self.v2_posts(self.cap - 1))
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertIn("reserved slot", to_post[0].decision)
+
+    def test_single_outlet_privacy_score_six_overflows_the_rolling_cap(self) -> None:
+        meta = self.meta()
+        to_post, clusters = self.poll([meta], self.v2_posts(self.cap))
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertEqual(to_post[0].items[0].title, META_MUSE, why)
+        self.assertIn("privacy", to_post[0].flags)
+        self.assertIn("cap bypass", to_post[0].decision)
+
+        blocked, clusters = self.poll([self.meta()], self.v2_posts(self.hard))
+        self.assertEqual(blocked, [], self.explain(clusters, blocked))
+        self.assertIn(f"hard cap {self.hard}/24h", clusters[0].skip)
+
+    def test_privacy_overflow_still_waits_out_the_min_gap(self) -> None:
+        to_post, clusters = self.poll([self.meta()], self.v2_posts(self.cap, hours_ago=0.5))
+        why = self.explain(clusters, to_post)
+        self.assertEqual(to_post, [], why)
+        self.assertIn("min gap", clusters[0].skip)
+
+    def test_non_privacy_single_outlet_still_cannot_overflow(self) -> None:
+        one = [self.item("Samsung launches Android 17 support", "9to5",
+                         published=self.now - timedelta(hours=4))]
+        to_post, clusters = self.poll(one, self.v2_posts(self.cap))
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertIn(f"rolling cap {self.cap}/24h", clusters[0].skip)
+
+    def test_privacy_below_five_still_cannot_overflow(self) -> None:
+        # One outlet (+2), privacy (+3), Gemini ai_feature (-2) = 3.0.
+        privacy = self.item("Samsung privacy tool for Gemini", "samsung",
+                            published=self.now - timedelta(hours=10))
+        cl = self.cluster([privacy])
+        self.assertIn("privacy", cl.flags)
+        self.assertLess(cl.score, 5.0)
+        to_post, clusters = self.poll([privacy], self.v2_posts(self.cap))
+        self.assertEqual(to_post, [], self.explain(clusters, to_post))
+        self.assertIn(f"rolling cap {self.cap}/24h", clusters[0].skip)
+
+    def test_meta_posts_ahead_of_lower_ranked_cap_bypass_candidates(self) -> None:
+        # Cap full, gap elapsed: Meta is queued only by the cap. HRV, Razr and
+        # Gmail are two-outlet bypass candidates ranked below Meta.
+        meta = self.meta(hours=4.5)
+        hrv = self.pair(HRV_PAIR, hours=2)
+        razr = self.pair(RAZR_PAIR, hours=2)
+        gmail = self.pair(GMAIL_PAIR, hours=2)
+        posted = self.v2_posts(self.cap)
+        to_post, clusters = self.poll([meta] + hrv + razr + gmail, posted)
+        why = self.explain(clusters, to_post)
+        meta_cl = self.cluster_titled(clusters, META_MUSE)
+        self.assertAlmostEqual(meta_cl.score, 6.0, places=2, msg=why)
+        self.assertGreater(poster_rank(meta_cl, self.cfg, self.now),
+                           poster_rank(self.cluster_titled(clusters, HRV_PAIR[0]),
+                                       self.cfg, self.now), why)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertEqual(to_post[0].items[0].title, META_MUSE, why)
+        self.assertIn("privacy", to_post[0].flags)
+        for title in (HRV_PAIR[0], RAZR_PAIR[0], GMAIL_PAIR[0]):
+            held = self.cluster_titled(clusters, title)
+            self.assertGreaterEqual(len(held.outlets), 2, why)
+            self.assertGreaterEqual(held.score, 4.0, why)
+            self.assertTrue((held.skip or "").startswith("queued"), why)
+            self.assertIn("one ordinary post per poll", held.skip, why)
+            self.assertNotIn("POST", held.decision or "", why)
+
+    def test_gap_bypass_does_not_jump_meta_while_the_cap_is_full(self) -> None:
+        meta = self.meta(hours=4.5)
+        hrv = self.pair(HRV_PAIR, hours=2)
+        posted = self.v2_posts(self.cap, hours_ago=0.5)
+        to_post, clusters = self.poll([meta] + hrv, posted)
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertEqual(to_post[0].items[0].title, META_MUSE, why)
+        self.assertIn("bypass slot over", to_post[0].decision)
+        held = self.cluster_titled(clusters, HRV_PAIR[0])
+        self.assertIn("bypass slot went to higher-ranked", held.skip, why)
+
+    def test_privacy_overflow_still_posts_to_android_when_routes_are_on(self) -> None:
+        self.cfg["routes_enabled"] = True
+        meta = self.meta()
+        to_post, clusters = self.poll([meta], self.v2_posts(self.cap))
+        why = self.explain(clusters, to_post)
+        self.assertEqual(len(to_post), 1, why)
+        self.assertEqual(to_post[0].community, "android", why)
+        self.assertEqual(to_post[0].items[0].title, META_MUSE, why)

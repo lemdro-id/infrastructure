@@ -15,10 +15,11 @@ What changed from v1:
     bypass also skips that gap.
   * Rolling 24h cap (not reset at midnight). The last reserved slots are
     high-priority only (score >= high_priority_min_score, or a privacy flag).
-    Big stories, and ordinary stories with enough independent outlets and
-    that score, may overflow up to cap + big_overflow. Those ordinary
-    stories also skip the min gap. Quiet hours, the hard cap, and one
-    ordinary post per poll still apply.
+    Big stories, ordinary stories with enough independent outlets and
+    that score, and privacy-flagged stories with score >=
+    privacy_overflow_min_score, may overflow up to cap + big_overflow.
+    The multi-outlet overflow stories also skip the min gap. Quiet hours,
+    the hard cap, and one ordinary post per poll still apply.
     * 48h dedupe by normalized URL, by story cluster, and by rare headline
     stems (3+ shared, or 2+ with one distinctive stem of 5+ characters), against
     our own state and against recent !android posts (human and bot). Generic
@@ -3348,14 +3349,18 @@ def decide(
     # The last `reserved_high_priority_slots` of the rolling cap are held for
     # score >= high_priority_min_score or a privacy flag. Once that cap is
     # full, a story with cap_bypass_min_outlets independent outlets and that
-    # same score may still post, up to the hard cap. The same stories also
-    # skip min_gap. Quiet hours, the hard cap, and one ordinary post per poll
-    # still apply (and a big story posted this poll still blocks ordinary).
+    # same score may still post, up to the hard cap. A privacy-flagged story
+    # with score >= privacy_overflow_min_score may also overflow, even from a
+    # single outlet (2026-12-31: Meta Muse / Signal, score 6, sat at the cap
+    # until it went stale). Multi-outlet bypass stories also skip min_gap.
+    # Quiet hours, the hard cap, and one ordinary post per poll still apply
+    # (and a big story posted this poll still blocks ordinary).
     # A story that does not qualify is skipped and the next queued story is
     # considered, so a lower-ranked bypass or high-priority story can still
     # take the open slot.
     # A bypass never posts past a higher-ranked queued story: see uses_bypass
-    # below (Sleeper 2026-12-09).
+    # below (Sleeper 2026-12-09). A higher-ranked story blocked only by the
+    # cap takes that overflow slot when it can use reserved/overflow itself.
     def rank(c: Cluster) -> float:
         hours = (now - c.first_published).total_seconds() / 3600
         return c.score - float(sched["age_decay_per_hour"]) * hours
@@ -3363,6 +3368,7 @@ def decide(
     reserved = int(sched.get("reserved_high_priority_slots") or 0)
     high_min = float(cfg["scoring"].get("high_priority_min_score") or 4)
     bypass_outlets = int(cfg["scoring"].get("cap_bypass_min_outlets") or 2)
+    privacy_overflow_min = float(cfg["scoring"].get("privacy_overflow_min_score") or 5)
     open_general = max(cap - reserved, 0)
 
     # (c) Sleeper 2026-12-10: once topic_fatigue fired, a story needs
@@ -3381,8 +3387,21 @@ def decide(
         # rolling cap is full (see overflow_ok).
         return len(c.outlets) >= bypass_outlets and c.score >= high_min
 
+    def privacy_overflow(c: Cluster) -> bool:
+        # Reserved slots already accept any privacy flag. Overflow used to
+        # require two outlets, so a single-outlet privacy story scoring 5+
+        # could not take a slot once the rolling cap was full.
+        return ("privacy" in c.flags and c.score >= privacy_overflow_min
+                and not fatigue_blocks_slot(c))
+
     def overflow_ok(c: Cluster) -> bool:
-        return cap_bypass(c) and not fatigue_blocks_slot(c)
+        return (cap_bypass(c) or privacy_overflow(c)) and not fatigue_blocks_slot(c)
+
+    def can_take_overflow_slot(c: Cluster) -> bool:
+        # Once the cap is full, a bypass may yield to a higher-ranked story
+        # that is high priority (score >= 4 or privacy) or that can overflow
+        # on its own. Cap allocation for ordinary overflow stays overflow_ok.
+        return high_priority(c) or overflow_ok(c)
 
     ord_c.sort(key=rank, reverse=True)
     quiet = in_quiet_hours(now, cfg)
@@ -3447,17 +3466,22 @@ def decide(
         # A bypass (min gap or the rolling cap) must never post past a
         # higher-ranked queued story. If cl only gets through on a bypass,
         # the best-ranked story that was held back by the gap or the cap
-        # (and could take that slot: high priority once the cap is full)
-        # takes the slot instead. Sorted order, so the first hit is the top.
-        # Sleeper 2026-12-09: GrapheneOS Messaging (score 6, rank 5.2) sat
-        # queued while two lower-ranked stories bypassed the cap and gap.
-        uses_bypass = cap_bypass(cl) and (count >= cap or gap_block)
+        # (and could take that slot: high priority or overflow-eligible once
+        # the cap is full) takes the slot instead. Sorted order, so the first
+        # hit is the top. Sleeper 2026-12-09: GrapheneOS Messaging (score 6,
+        # rank 5.2) sat queued while two lower-ranked stories bypassed the
+        # cap and gap. 2026-12-31: a single-outlet privacy 6.0 story blocked
+        # only by the cap must take the slot ahead of a lower-ranked bypass.
+        uses_bypass = (cap_bypass(cl) or privacy_overflow(cl)) and (count >= cap or gap_block)
         if uses_bypass:
             took = False
             for earlier in ord_c[:idx]:
                 if not (earlier.skip or "").startswith("queued (rank"):
                     continue
-                if count >= open_general and not high_priority(earlier):
+                if count >= cap:
+                    if not can_take_overflow_slot(earlier):
+                        continue
+                elif count >= open_general and not high_priority(earlier):
                     continue
                 earlier.skip = None
                 if postable(earlier):
